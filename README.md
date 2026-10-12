@@ -1,6 +1,254 @@
 # Autonomous AI Worker
 
-Accepts a natural-language business task, plans it, executes it with real tool calls against a
-simulated company application, recovers from failures, and independently verifies the result.
+Give it a business task in plain language, for example
 
-Work in progress.
+> Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm
+
+and it works out what is being asked, plans the steps, carries them out with real tool calls
+(documents on disk, a company application over HTTP), recovers from the failures it can recover
+from, asks a person when it cannot decide safely, and then checks the outcome independently before
+it reports `SUCCESS`, `PARTIAL`, `FAILED` or `NEEDS_INPUT`.
+
+The rule throughout: **deterministic code decides, the model advises.** A model may read the
+request, write the plan and locate invoice fields, but every value it returns is checked against
+its source, every plan is validated before it runs, and every model role has a rule-based fallback.
+With no API keys at all the worker still runs end to end.
+
+## Quick start
+
+Needs Python 3.11+ (developed on 3.14).
+
+```bash
+python -m venv .venv && .venv/bin/pip install -e ".[dev]"
+cp .env.example .env              # optional: add free-tier keys (Gemini, Groq, OpenRouter)
+source .venv/bin/activate
+
+python -m company_app             # the simulated company app: http://127.0.0.1:8765/
+worker doctor                     # in another shell: checks the app, documents, model providers
+worker run "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm"
+```
+
+`scripts/demo.sh` starts its own app instance (port 8799, `var/demo.db`), resets it, and walks
+through five scenarios: the happy path, an ambiguous vendor, a write that fails after it was saved,
+an approval, and the second task type. `scripts/demo.sh --no-llm` runs it on rules only.
+
+Tests (the company app runs as a real HTTP server inside the test session):
+
+```bash
+scripts/capped.sh .venv/bin/pytest          # live model tests are excluded
+scripts/capped.sh .venv/bin/pytest -m live  # real providers, needs keys in .env
+.venv/bin/ruff check .
+```
+
+`scripts/capped.sh` runs a command in a memory-capped systemd scope (default 1.5 GB, no swap), so a
+runaway process is killed instead of freezing the machine.
+
+## What a run looks like
+
+```
+• understood: process_invoice, vendor=Acme Corp
+• plan (template): s1 find_documents → s2 read_document → s3 extract_fields → s4 app_create
+▶ s1 find_documents query=Acme Corp
+  ✓ s1 path=acme_corp_INV-1057.pdf, vendor=Acme Corp, invoice_number=INV-1057, invoice_date=2026-09-28
+▶ s2 read_document path=acme_corp_INV-1057.pdf
+  ✓ s2 acme_corp_INV-1057.pdf (775 chars)
+▶ s3 extract_fields
+  ✓ s3 Acme Corp INV-1057, 4250.00 USD, due 2026-10-28 [rules]
+▶ s4 app_create invoice={…}
+  ✓ s4 #1: created
+• verification: verified (17/17 checks passed)
+
+■ SUCCESS  Acme Corp INV-1057 (4250.00 USD, due 2026-10-28) is record #1 in the company app
+(created); verified against the app and the source document
+```
+
+When it needs a person it stops with `NEEDS_INPUT` and a numbered question. Answer at the prompt,
+or later with `worker answer <task> "<number or text>"`. Every task leaves `runs/<task>/` behind:
+`state.json` (resumable state), `trace.jsonl` (every event, arguments and timings), `report.md`
+(outcome, plan, verification evidence, decisions) and `llm/` (every model request and reply).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    R(["request"]) --> U["understand<br/>model or rules;<br/>values must appear<br/>in the request"]
+    U --> P["plan<br/>model plan, validated<br/>(one repair turn);<br/>else the intent's template"]
+    P --> E["execute<br/>typed tools · retries ·<br/>approval gate ·<br/>bounded replanning"]
+    E --> V["verify<br/>fresh reads of the app<br/>and the source document"]
+    V --> S(["SUCCESS / PARTIAL / FAILED<br/>+ report.md"])
+    U -. missing vendor .-> Q[["NEEDS_INPUT<br/>question or approval"]]
+    E -. ambiguity, issues, approval .-> Q
+    Q -. worker answer .-> E
+    E <--> T[("documents folder<br/>company app (HTTP)")]
+    M{{"model chain<br/>Gemini → Groq → OpenRouter<br/>critic: Groq / Ollama"}} -. advises .-> U & P & E
+```
+
+| Part | Where | What it does |
+|---|---|---|
+| Contracts | `worker/schemas.py` | `TaskSpec`, `Plan`/`Step`, `ToolResult`, `Verification`, `TaskState`: the only things components exchange |
+| Intents | `worker/agent/intents.py` | everything task-specific: required parameters and tools, template plan, verifier, description |
+| Understanding | `worker/agent/understand.py` | model reading with a grounding check, rule-based reader as fallback; missing parameters computed in code |
+| Planner | `worker/agent/planner.py` | `$ref` wiring between steps, `validate_plan` (tools, arguments, types, references, required tools, user-only arguments), templates, replanning |
+| Executor | `worker/agent/executor.py` | the loop; state saved after every transition; retries with backoff; approval gate; time and step budgets; resume after a crash |
+| Tools | `worker/tools/` | `find_documents`, `read_document`, `extract_fields`, `app_search`, `app_get`, `app_create`, `app_update`, each with a typed argument model |
+| Verifier | `worker/agent/verifier.py` | trusts no tool output: its own HTTP client, re-reads the source document, compares stored records with what was meant |
+| Policy | `worker/safety/policy.py` | which writes need human approval |
+| Model layer | `worker/llm/` | one client for every OpenAI-compatible API: fallback chain, retries, budgets, disk cache, call log, JSON schema validation |
+| Company app | `company_app/` | FastAPI + SQLite accounts-payable service with an HTML view and fault injection; imports nothing from `worker` |
+
+## Design decisions
+
+- **Models advise, code decides.** Model replies must validate against a pydantic schema. Values
+  a model reports (vendor, invoice number, field snippets) must appear verbatim in the request or
+  document, or they are dropped. A model can never set the arguments reserved for a person's answer
+  (`accept_issues`, `accept_unreadable`, `on_conflict`); plans that try are rejected.
+- **Two extractors, merged per field.** The rule-based extractor always runs; with a model
+  available both run, and a disagreement on any field becomes a question rather than a guess. An
+  optional critic (a second model, preferably from another provider) checks the total, due date and
+  invoice number; it can only add doubt, never remove it. See `deploy/ollama/README.md`.
+- **Validated plans, template fallback.** A model plan gets one repair turn with the validation
+  errors, then the intent's template plan is used. A plan whose arguments turn out wrong at run time
+  (bad reference, invalid input) is replanned at most `max_replans` times; template plans never are.
+- **Writes are idempotent by construction.** `app_create` looks for the record first, sends an
+  `Idempotency-Key` derived from the content, and when the outcome of a write is unknown (timeout,
+  5xx) reads back before reporting anything. Retrying is therefore always safe, and a crash right
+  after a write resumes without a duplicate.
+- **Approval is policy, in code.** Amounts at or above 10,000.00, a currency other than USD,
+  overwriting a record, and every update to an existing record need a person's approval. An approval
+  covers the exact write that was shown; if an answer changes that write, it is asked again.
+- **Independent verification decides the status.** `SUCCESS` means the verifier confirmed the
+  outcome in the company app (and, for entered invoices, that every extracted value is still in the
+  source document and no newer invoice was skipped). A write that cannot be confirmed is `PARTIAL`;
+  a confirmed wrong state is `FAILED` with "manual review needed".
+- **Everything is bounded.** Steps, retries, replans, model calls, critic calls, wall-clock time,
+  HTTP and model timeouts, document size, PDF pages and text length all have limits in
+  `config.toml`; hitting one ends the task with a clear reason.
+- **No agent framework.** The loop is about 400 lines of plain Python, so every decision is visible
+  in the trace and testable without mocking a framework.
+
+## Failure matrix
+
+Every row is an end-to-end test against the real company app (`tests/test_scenarios.py`,
+`tests/test_llm.py`, `tests/test_mark_paid.py`, `tests/test_execution.py`).
+
+| Situation | What the worker does | Result |
+|---|---|---|
+| Request names no vendor | asks which vendor | continues |
+| Vendor name matches two vendors ("Acme") | asks which one | continues |
+| Vendor not on file | lists the vendors it has | FAILED |
+| Latest document is unreadable (corrupt PDF) | never skips it silently: offers the latest readable one or abort | asks |
+| Invoice has no due date | asks before entering it without one | asks |
+| Subtotal + tax ≠ total | asks; abort writes nothing | asks |
+| Model and rules read a field differently | asks | asks |
+| Model value not in the document | uses the rule-based value, with a note | continues |
+| Critic doubts a value | asks | asks |
+| Model plan invalid | one repair turn, then the template plan | continues |
+| Plan argument wrong at run time | replans the remaining steps (bounded) | continues / FAILED |
+| No model reachable (or no keys) | rule-based reader, template plan, rule-based extractor | continues |
+| Company app returns 503 | retries with backoff | SUCCESS |
+| Company app down | bounded retries | FAILED |
+| Write saved, then the app answers 500 | read-back confirms it | SUCCESS, one record |
+| Write slower than the timeout | retry replays via the idempotency key | SUCCESS, one record |
+| Invoice already entered | no write | SUCCESS |
+| A different record with the same number exists | asks to overwrite, then asks for approval | asks |
+| Amount at or above the threshold | approval; deny writes nothing | asks |
+| App stores something other than what it echoes | the verifier catches it | FAILED, manual review |
+| Write done but the app becomes unreadable | cannot confirm | PARTIAL |
+| Process killed right after a write | `worker resume` finishes without a duplicate | SUCCESS |
+| A tool raises (a bug) | task ends cleanly with the traceback in the trace | FAILED |
+| Step or time budget used up | stops | FAILED (PARTIAL if something was written) |
+| Request is not a supported task | says so | FAILED |
+| Mark paid: approved / denied / already paid | update / nothing changes / "no change needed" | SUCCESS / FAILED / SUCCESS |
+| Mark paid: model plan also changes the amount | approval shows the exact change; the verifier fails it | FAILED, manual review |
+
+## Adding a task type
+
+The second task, "Mark the latest Acme Corp invoice as paid", was added without touching the
+executor, planner, tools or policy. Files changed:
+
+- `worker/agent/intents.py`: the `mark_invoice_paid` intent (required parameter `vendor`, required
+  tool `app_update`, template `app_search pick=latest → app_update {status: paid}`, description).
+- `worker/agent/verifier.py`: `verify_mark_paid` (the record is the requested or the latest one, it
+  is the one that was updated, its status is `paid`, every other field is unchanged).
+- `tests/test_mark_paid.py` and a live test in `tests/test_live.py`.
+
+The rule-based reader already recognised "mark … paid", and the model reader picks up new intents
+from their descriptions.
+
+## Models, APIs and frameworks
+
+| | Used for |
+|---|---|
+| Google Gemini (`gemini-flash-latest`, AI Studio free tier) | first choice for understanding, planning, extraction |
+| Groq (`openai/gpt-oss-120b`, free tier) | fallback for the same roles; default critic |
+| OpenRouter (`openai/gpt-oss-20b:free`) | last fallback |
+| Ollama (`qwen2.5:3b`, optional, on another machine) | local critic (`deploy/ollama/`) |
+| FastAPI, uvicorn, SQLite | the simulated company app |
+| httpx, pydantic v2, pypdf, python-dotenv, rich | HTTP, schemas and validation, PDF text, config, CLI |
+| pytest, ruff, fpdf2 | tests, lint, generating the sample PDFs (`scripts/make_invoices.py`) |
+
+All providers are reached through their OpenAI-compatible chat endpoints with `temperature 0`.
+Per provider: a timeout or connection error moves on to the next one; a 429 waits once if
+`Retry-After` is at most 10 s; a 5xx is retried once; 401/403/404 skips that provider for the rest
+of the process; an invalid reply gets one repair turn. Replies are cached on disk, so
+`worker replay <task>` reruns a task offline with the same model answers.
+
+## CLI
+
+```
+worker run "<request>" [--non-interactive] [--no-llm] [--offline] [--critic]
+worker answer TASK "<answer>"     worker resume TASK      worker replay TASK
+worker status [TASK]              worker trace TASK       worker doctor
+```
+
+`TASK` is a task id, `last`, or a unique prefix. Exit codes: 0 SUCCESS, 1 FAILED, 2 PARTIAL,
+3 NEEDS_INPUT. Settings live in `config.toml`; keys and overrides (`<PROVIDER>_MODEL`,
+`<PROVIDER>_BASE_URL`, `COMPANY_APP_URL`, `CRITIC_ENABLED`) in `.env` (see `.env.example`).
+
+## Limitations
+
+- No OCR: scanned or image-only PDFs are reported as unreadable.
+- Single user, single process per task; no locking if two processes resume the same task.
+- The rule-based extractor is tuned to common invoice layouts (labelled fields, a "Total" line).
+  Unusual layouts depend on a model, and then still need the model's values to be in the document.
+- Free-tier rate limits: a busy provider is skipped for that call, and the per-task model budget
+  (8 calls) can run out, after which the rule-based paths take over.
+- Currencies are recognised from the codes and symbols of USD, EUR, GBP and INR. When none is found
+  the invoice is entered as USD and the report notes the assumption.
+- Day/month-ambiguous dates such as 03/04/2026 are refused rather than guessed.
+- The company app is simulated. Real systems would need an adapter per API, and the verifier can
+  only check what the API exposes.
+
+## Assumptions
+
+- All documents and records are synthetic. Free model tiers may use prompts for training, so real
+  invoices should not be sent to them.
+- "Latest" means the latest invoice date on the document (or, in the company app, the latest
+  invoice date and then the newest record), not the file's modification time.
+- An invoice is identified by vendor (case, punctuation and spacing ignored) plus invoice number
+  (case ignored).
+- Amounts are stored in the invoice's own currency; there is no conversion. The approval threshold
+  applies to the amount as written, and any non-USD invoice needs approval anyway.
+
+## Future work
+
+- OCR for scanned invoices, behind the same grounding checks.
+- Approvals and questions through a web page or chat instead of the terminal, for several users.
+- More task types (void an invoice, change a due date, reconcile a statement) as new intents.
+- Provider-native structured output where available, instead of validate-and-repair.
+- Adapters for real accounting APIs, with the same idempotency and read-back rules.
+
+## Layout
+
+```
+company_app/        simulated accounts-payable service (FastAPI + SQLite, fault injection)
+worker/agent/       intents, understanding, planner, executor, verifier, report, run store
+worker/tools/       document and company-app tools, field extraction
+worker/llm/         model client and prompts
+worker/safety/      approval policy
+worker/cli.py       command-line interface
+data/invoices/      sample invoices (PDF and text), data/ground_truth.json
+deploy/ollama/      optional local critic: compose file, setup script, README
+scripts/            capped.sh (memory cap), demo.sh, make_invoices.py
+tests/              unit, scenario and live tests
+```

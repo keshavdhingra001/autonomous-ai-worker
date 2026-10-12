@@ -42,6 +42,10 @@ def read_app(cfg: Config, path: str, params: dict[str, Any] | None = None) -> tu
     return None, last
 
 
+def _unreadable(code: int | None, detail: Any) -> Check:
+    return Check(name="company app readable", passed=False, note=f"{code or ''} {detail or ''}".strip())
+
+
 def _verdict(checks: list[Check], *, missing: bool = False, duplicate: bool = False) -> Verification:
     if missing:
         verdict = "missing"
@@ -86,7 +90,7 @@ def verify_invoice_entry(state: TaskState, cfg: Config) -> Verification:
     # Query by vendor only and match the number here, so case variants count as duplicates.
     code, body = read_app(cfg, "/api/invoices", {"vendor": inv["vendor"]})
     if code is None or body is None:
-        checks.append(Check(name="company app readable", passed=False, note=f"{code or ''} {body or ''}".strip()))
+        checks.append(_unreadable(code, body))
         return Verification(verdict="inconclusive", checks=checks)
     hits = [r for r in body["invoices"] if same_invoice(r, inv["vendor"], inv["invoice_number"])]
     checks.append(Check(name="record exists in the company app", passed=bool(hits),
@@ -109,7 +113,7 @@ def _target_checks(spec: TaskSpec | None, target: dict[str, Any], cfg: Config) -
                       expected=spec.invoice_number, actual=target["invoice_number"])], True
     code, body = read_app(cfg, "/api/invoices", {"vendor": target["vendor"]})
     if code is None or body is None:
-        return [Check(name="company app readable", passed=False, note=f"{code or ''} {body or ''}".strip())], False
+        return [_unreadable(code, body)], False
     key = (target["invoice_date"], target["id"])  # the app's own order: newest invoice date, then newest id
     newer = [r for r in body["invoices"] if norm_vendor(r["vendor"]) == norm_vendor(target["vendor"])
              and (r["invoice_date"], r["id"]) > key]
@@ -138,7 +142,7 @@ def verify_mark_paid(state: TaskState, cfg: Config) -> Verification:
                             actual="not found"))
         return _verdict(checks, missing=True)
     if code is None or record is None:
-        checks.append(Check(name="company app readable", passed=False, note=f"{code or ''} {record or ''}".strip()))
+        checks.append(_unreadable(code, record))
         return Verification(verdict="inconclusive", checks=checks)
     checks.append(Check(name="status is paid", passed=record.get("status") == "paid", expected="paid",
                         actual=record.get("status")))
