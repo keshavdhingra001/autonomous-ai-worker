@@ -23,10 +23,11 @@ from worker.agent.report import summarize, write_report
 from worker.agent.state import MAX_ITEMS, RunStore, Trace, now_iso
 from worker.agent.understand import QUESTIONS, missing_params, understand
 from worker.config import Config
+from worker.safety.policy import approval_reason
 from worker.schemas import Check, FinalStatus, Option, PendingInput, Step, TaskState, ToolResult
 from worker.tools.base import Registry, Tool, ToolContext, default_registry
 
-ABORT = "Abort"
+ABORT, APPROVE, DENY = "Abort", "Approve", "Deny"
 _UNCHANGED = ("already present", "no change")
 _ABORT_WORDS = {"abort", "cancel", "stop", "quit", "exit"}
 _YES_WORDS = {"y", "yes", "approve", "approved", "ok", "okay", "proceed", "continue", "accept"}
@@ -57,12 +58,12 @@ def match_option(options: list[Option], text: str) -> Option | None:
     if t in by_label:
         return by_label[t]
     if t in _ABORT_WORDS:
-        return by_label.get(ABORT.lower())
+        return by_label.get(ABORT.lower()) or by_label.get(DENY.lower())
     if t in _YES_WORDS:
         real = [o for o in options if o.label != ABORT]
-        return by_label.get("approve") or (real[0] if len(real) == 1 else None)
+        return by_label.get(APPROVE.lower()) or (real[0] if len(real) == 1 else None)
     if t in _NO_WORDS:
-        return by_label.get("deny") or by_label.get(ABORT.lower())
+        return by_label.get(DENY.lower()) or by_label.get(ABORT.lower())
     hits = [o for o in options if t in o.label.lower()]
     return hits[0] if len(hits) == 1 else None
 
@@ -130,13 +131,21 @@ class Worker:
         trace.emit("answer", kind=pending.kind, step=pending.step_id, answer=label)
         state.pending, state.status, state.reason = None, None, ""
 
-        if option is not None:
+        if pending.kind == "approval":
+            approved = option.label == APPROVE
+            state.approvals[pending.step_id] = "approved" if approved else "denied"
+            trace.emit("approval", step=pending.step_id, decision=state.approvals[pending.step_id])
+            if not approved:
+                self._stop(state, trace, "approval denied; no changes made by that step")
+                return self._close(state)
+        elif option is not None:
             if option.label == ABORT:
                 self._stop(state, trace, "aborted by the user")
                 return self._close(state)
             step = self._step(state, pending.step_id)
             step.args = {**step.args, **option.args}
             step.status = "pending"
+            state.approvals.pop(step.id, None)  # an approval covers the exact write it was given for
         return self._advance(state)
 
     # --- loop -----------------------------------------------------------------------------
@@ -256,6 +265,15 @@ class Worker:
                 trace.emit("step_result", step=step.id, tool=step.tool, status="error", error=bad.error)
                 return self._stop(state, trace, f"step {step.id} ({step.tool}) has unusable arguments: "
                                                 f"{bad.error.message}")
+
+            if tool.side_effect == "write" and state.approvals.get(step.id) != "approved":
+                reason = approval_reason(tool.name, args.model_dump(mode="json"), self.cfg)
+                if reason:
+                    step.status = "pending"
+                    return self._ask(state, trace, PendingInput(
+                        kind="approval", step_id=step.id,
+                        question=f"Step {step.id} ({step.purpose or step.tool}) needs approval: {reason}. Approve?",
+                        options=[Option(label=APPROVE), Option(label=DENY)]))
 
             if step.status == "pending":
                 if state.usage["steps"] >= self.cfg.budgets.max_steps:
