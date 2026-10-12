@@ -1,0 +1,337 @@
+"""The execution loop: understand → plan → execute → verify, with state saved after every transition.
+
+Code decides everything that matters here: which step runs next, whether an error is retried,
+when to stop and ask, and what the final status is. The loop is resumable at any point because
+the full TaskState is on disk; a step left "running" by a crash is re-run only if its tool is
+idempotent.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import httpx
+from pydantic import ValidationError
+
+from worker.agent.intents import INTENTS
+from worker.agent.planner import PlanError, RefError, make_plan, resolve_refs
+from worker.agent.report import summarize, write_report
+from worker.agent.state import MAX_ITEMS, RunStore, Trace, now_iso
+from worker.agent.understand import QUESTIONS, missing_params, understand
+from worker.config import Config
+from worker.schemas import Check, FinalStatus, Option, PendingInput, Step, TaskState, ToolResult
+from worker.tools.base import Registry, Tool, ToolContext, default_registry
+
+ABORT = "Abort"
+_UNCHANGED = ("already present", "no change")
+_ABORT_WORDS = {"abort", "cancel", "stop", "quit", "exit"}
+_YES_WORDS = {"y", "yes", "approve", "approved", "ok", "okay", "proceed", "continue", "accept"}
+_NO_WORDS = {"n", "no", "deny", "denied", "reject"}
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+@dataclass
+class _Run:
+    state: TaskState
+    trace: Trace
+    ctx: ToolContext
+    deadline: float
+
+
+def match_option(options: list[Option], text: str) -> Option | None:
+    """Match an answer to an option by number, label, keyword (yes/no/abort) or unique label fragment."""
+    t = " ".join(text.lower().split()).strip(" .!")
+    if not t:
+        return None
+    if t.isdigit():
+        i = int(t) - 1
+        return options[i] if 0 <= i < len(options) else None
+    by_label = {o.label.lower(): o for o in options}
+    if t in by_label:
+        return by_label[t]
+    if t in _ABORT_WORDS:
+        return by_label.get(ABORT.lower())
+    if t in _YES_WORDS:
+        real = [o for o in options if o.label != ABORT]
+        return by_label.get("approve") or (real[0] if len(real) == 1 else None)
+    if t in _NO_WORDS:
+        return by_label.get("deny") or by_label.get(ABORT.lower())
+    hits = [o for o in options if t in o.label.lower()]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _traceback() -> list[str]:
+    return traceback.format_exc().splitlines()[-MAX_ITEMS:]
+
+
+def _check_text(c: Check) -> str:
+    if c.note:
+        return f"{c.name} ({c.note})"
+    return f"{c.name}: expected {c.expected!r}, found {c.actual!r}"
+
+
+class Worker:
+    def __init__(self, cfg: Config, *, llm=None, registry: Registry | None = None,
+                 store: RunStore | None = None, on_event: Callable[[dict], None] | None = None):
+        self.cfg = cfg
+        self.llm = llm
+        self.registry = registry or default_registry()
+        self.store = store or RunStore(cfg.paths.runs_dir)
+        self.on_event = on_event
+
+    # --- public API -----------------------------------------------------------------------
+
+    def start(self, request: str) -> TaskState:
+        request = " ".join(request.split())
+        if not request:
+            raise ValueError("the request is empty")
+        state = TaskState(task_id=self.store.new_task_id(), request=request, created_at=now_iso())
+        self._trace(state).emit("task_started", task_id=state.task_id, request=request)
+        self.store.save(state)
+        return self._advance(state)
+
+    def resume(self, task_id: str) -> TaskState:
+        """Continue an interrupted task. Finished or waiting tasks are returned unchanged."""
+        state = self.store.load(task_id)
+        if state.status is None:
+            self._trace(state).emit("task_resumed", phase=state.phase)
+            return self._advance(state)
+        return state
+
+    def answer(self, task_id: str, text: str) -> TaskState:
+        state = self.store.load(task_id)
+        pending = state.pending
+        if state.status != FinalStatus.NEEDS_INPUT or pending is None:
+            raise ValueError(f"task {state.task_id} is not waiting for input "
+                             f"(status: {state.status.value if state.status else 'in progress'})")
+        trace = self._trace(state)
+        option = None
+        if pending.kind == "field":
+            label = " ".join(text.split())
+            if not label:
+                raise ValueError("the answer is empty")
+            setattr(state.spec, pending.field, label)
+        else:
+            option = match_option(pending.options, text)
+            if option is None:
+                choices = "; ".join(f"{i}) {o.label}" for i, o in enumerate(pending.options, 1))
+                raise ValueError(f"{text!r} does not match an option. Choose one of: {choices}")
+            label = option.label
+
+        state.answers.append({"kind": pending.kind, "question": pending.question, "answer": label,
+                              "step": pending.step_id, "at": now_iso()})
+        trace.emit("answer", kind=pending.kind, step=pending.step_id, answer=label)
+        state.pending, state.status, state.reason = None, None, ""
+
+        if option is not None:
+            if option.label == ABORT:
+                self._stop(state, trace, "aborted by the user")
+                return self._close(state)
+            step = self._step(state, pending.step_id)
+            step.args = {**step.args, **option.args}
+            step.status = "pending"
+        return self._advance(state)
+
+    # --- loop -----------------------------------------------------------------------------
+
+    def _trace(self, state: TaskState) -> Trace:
+        return self.store.trace(state.task_id, self.on_event)
+
+    def _advance(self, state: TaskState) -> TaskState:
+        trace = self._trace(state)
+        handlers = {"understand": self._understand, "plan": self._plan,
+                    "execute": self._execute, "verify": self._verify}
+        try:
+            with httpx.Client(base_url=self.cfg.app.base_url, timeout=self.cfg.budgets.tool_timeout_s) as http:
+                ctx = ToolContext(cfg=self.cfg, http=http, llm=None, state=state, emit=trace.emit)
+                run = _Run(state, trace, ctx, time.monotonic() + self.cfg.budgets.task_timeout_s)
+                while state.status is None:
+                    self._check_deadline(run)
+                    handlers[state.phase](run)
+                    self.store.save(state)
+        except BudgetExceeded as exc:
+            self._stop(state, trace, str(exc))
+        except Exception as exc:  # a bug must end the task cleanly, with evidence; Ctrl-C/crashes propagate
+            trace.emit("internal_error", error=f"{type(exc).__name__}: {exc}", traceback=_traceback())
+            self._stop(state, trace, f"internal error: {type(exc).__name__}: {exc}")
+        finally:
+            self._close(state)
+        return state
+
+    def _close(self, state: TaskState) -> TaskState:
+        self.store.save(state)
+        if state.status is not None:
+            write_report(state, self.cfg, self.store.dir(state.task_id))
+        return state
+
+    def _check_deadline(self, run: _Run) -> None:
+        if time.monotonic() > run.deadline:
+            raise BudgetExceeded(f"time limit of {self.cfg.budgets.task_timeout_s:g}s for one run reached")
+
+    def _finish(self, state: TaskState, trace: Trace, status: FinalStatus, reason: str) -> None:
+        state.status, state.reason, state.phase = status, reason, "done"
+        trace.emit("finished", status=status.value, reason=reason)
+
+    def _stop(self, state: TaskState, trace: Trace, reason: str) -> None:
+        """End early. PARTIAL if something was already changed in the company app, else FAILED."""
+        changed = [w for w in state.writes if w.get("changed")]
+        if changed:
+            done = "; ".join(f"record #{w.get('record_id')} {w['outcome']}" for w in changed)
+            self._finish(state, trace, FinalStatus.PARTIAL, f"{reason}. Changes already made: {done}")
+        else:
+            self._finish(state, trace, FinalStatus.FAILED, reason)
+
+    def _ask(self, state: TaskState, trace: Trace, pending: PendingInput) -> None:
+        state.pending, state.status, state.reason = pending, FinalStatus.NEEDS_INPUT, pending.question
+        trace.emit("question", kind=pending.kind, step=pending.step_id, question=pending.question,
+                   options=[o.label for o in pending.options])
+
+    @staticmethod
+    def _step(state: TaskState, step_id: str | None) -> Step:
+        return next(s for s in state.plan.steps if s.id == step_id)
+
+    # --- phases ---------------------------------------------------------------------------
+
+    def _understand(self, run: _Run) -> None:
+        state = run.state
+        if state.spec is None:
+            state.spec = understand(state.request)
+            run.trace.emit("understood", **state.spec.model_dump(exclude={"raw_request"}))
+        spec = state.spec
+        if spec.intent not in INTENTS:
+            supported = "; ".join(d.description for d in INTENTS.values())
+            return self._finish(state, run.trace, FinalStatus.FAILED,
+                                f"this request is not a task I can do. Supported: {supported}")
+        spec.missing = missing_params(spec)
+        if spec.missing:
+            name = spec.missing[0]
+            return self._ask(state, run.trace, PendingInput(
+                kind="field", field=name, question=QUESTIONS.get(name, f"What is the {name.replace('_', ' ')}?")))
+        state.phase = "plan"
+
+    def _plan(self, run: _Run) -> None:
+        state = run.state
+        try:
+            state.plan = make_plan(state.spec, INTENTS[state.spec.intent], self.registry, self.cfg)
+        except PlanError as exc:
+            return self._stop(state, run.trace, f"no valid plan: {exc}")
+        run.trace.emit("planned", source=state.plan.source, provider=state.plan.provider,
+                       steps=[s.model_dump(include={"id", "tool", "args", "purpose"}) for s in state.plan.steps])
+        state.phase = "execute"
+
+    def _execute(self, run: _Run) -> None:
+        state, trace = run.state, run.trace
+        while True:
+            step = next((s for s in state.plan.steps if s.status in ("pending", "running")), None)
+            if step is None:
+                state.phase = "verify"
+                return
+            self._check_deadline(run)
+            tool = self.registry.get(step.tool)
+
+            if step.status == "running":  # interrupted by a crash in an earlier run
+                trace.emit("resume_step", step=step.id, tool=step.tool, idempotent=tool.idempotent)
+                if not tool.idempotent:
+                    step.status = "failed"
+                    step.result = ToolResult.fail("interrupted", "interrupted mid-run; not safe to repeat")
+                    return self._stop(state, trace, f"step {step.id} ({step.tool}) was interrupted and is not "
+                                                    "safe to repeat; check the company app manually")
+                state.notes.append(f"step {step.id} ({step.tool}) was interrupted and re-run on resume "
+                                   "(safe: the tool is idempotent)")
+
+            try:
+                args = tool.Args.model_validate(resolve_refs(step.args, {s.id: s for s in state.plan.steps}))
+            except (RefError, ValidationError) as exc:
+                bad = (ToolResult.fail("ref_error", str(exc)) if isinstance(exc, RefError) else
+                       ToolResult.fail("invalid_input", "; ".join(
+                           f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:3])))
+                step.status, step.result = "failed", bad
+                trace.emit("step_result", step=step.id, tool=step.tool, status="error", error=bad.error)
+                return self._stop(state, trace, f"step {step.id} ({step.tool}) has unusable arguments: "
+                                                f"{bad.error.message}")
+
+            if step.status == "pending":
+                if state.usage["steps"] >= self.cfg.budgets.max_steps:
+                    raise BudgetExceeded(f"step budget used up ({self.cfg.budgets.max_steps} tool executions)")
+                state.usage["steps"] += 1
+                step.status = "running"
+                self.store.save(state)  # a crash from here on leaves the step visibly "running"
+
+            result = self._run_tool(run, step, tool, args)
+            step.result = result
+            if result.status == "ok":
+                step.status = "done"
+                state.facts.update(result.facts)
+                if tool.side_effect == "write":
+                    outcome = str(result.data.get("outcome", "done"))
+                    state.writes.append({"step": step.id, "tool": step.tool, "record_id": result.data.get("id"),
+                                         "outcome": outcome, "changed": not outcome.startswith(_UNCHANGED)})
+                self.store.save(state)
+                continue
+            if result.status == "needs_input":
+                step.status = "pending"
+                return self._ask(state, trace, PendingInput(
+                    kind="choice", question=result.question or "How should I continue?", step_id=step.id,
+                    options=[*result.options, Option(label=ABORT)]))
+            step.status = "failed"
+            return self._stop(state, trace, f"step {step.id} ({step.tool}) failed: "
+                                            f"{result.error.type}: {result.error.message}")
+
+    def _run_tool(self, run: _Run, step: Step, tool: Tool, args) -> ToolResult:
+        """Run one step, retrying retryable errors with backoff when repeating the call is safe."""
+        b = self.cfg.budgets
+        backoff = b.retry_backoff_s or [0.0]
+        may_retry = tool.side_effect == "read" or tool.idempotent
+        attempt = 0
+        while True:
+            attempt += 1
+            step.attempts += 1
+            run.trace.emit("step_started", step=step.id, tool=step.tool, attempt=attempt,
+                           args=args.model_dump(mode="json", exclude_unset=True))
+            t0 = time.monotonic()
+            try:
+                result = tool.run(args, run.ctx)
+            except Exception as exc:  # a tool bug is a non-retryable failure of that step, not of the worker
+                run.trace.emit("tool_exception", step=step.id, error=f"{type(exc).__name__}: {exc}",
+                               traceback=_traceback())
+                result = ToolResult.fail("internal", f"{tool.name} crashed: {type(exc).__name__}: {exc}")
+            summary = (summarize(result.data) if result.status == "ok" else
+                       result.error.message if result.error else (result.question or "").splitlines()[0])
+            run.trace.emit("step_result", step=step.id, tool=step.tool, attempt=attempt, status=result.status,
+                           ms=round((time.monotonic() - t0) * 1000), summary=summary, error=result.error,
+                           data=result.data)
+            err = result.error
+            if result.status != "error" or not (err.retryable and may_retry) or attempt >= b.max_retries:
+                return result
+            delay = backoff[min(attempt - 1, len(backoff) - 1)] * random.uniform(1.0, 1.2)
+            if time.monotonic() + delay > run.deadline:
+                return result
+            run.trace.emit("retry", step=step.id, after=err.type, next_attempt=attempt + 1, delay_s=round(delay, 3))
+            time.sleep(delay)
+
+    def _verify(self, run: _Run) -> None:
+        state, trace = run.state, run.trace
+        intent = INTENTS[state.spec.intent]
+        v = intent.verify(state, self.cfg)
+        state.verification = v
+        trace.emit("verified", verdict=v.verdict, passed=sum(c.passed for c in v.checks), total=len(v.checks),
+                   failed=[_check_text(c) for c in v.failed_checks])
+        wrote = any(w.get("changed") for w in state.writes)
+        if v.verdict == "verified":
+            return self._finish(state, trace, FinalStatus.SUCCESS, intent.describe(state))
+        failed = "; ".join(_check_text(c) for c in v.failed_checks)
+        if v.verdict == "inconclusive":
+            status = FinalStatus.PARTIAL if wrote else FinalStatus.FAILED
+            extra = "; the write was reported done but could not be confirmed" if wrote else ""
+            return self._finish(state, trace, status, f"could not verify the outcome: {failed}{extra}")
+        reason = f"verification found {v.verdict}: {failed}"
+        if wrote:
+            reason += "; a record was written; manual review needed"
+        self._finish(state, trace, FinalStatus.FAILED, reason)

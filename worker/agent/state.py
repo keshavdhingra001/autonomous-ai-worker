@@ -64,7 +64,9 @@ class RunStore:
         runs_dir.mkdir(parents=True, exist_ok=True)
 
     def new_task_id(self) -> str:
-        return f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+        """Sortable by creation time (millisecond resolution), so 'last' is the newest task."""
+        now = datetime.now()
+        return f"{now:%Y%m%d-%H%M%S}{now.microsecond // 1000:03d}-{secrets.token_hex(2)}"
 
     def resolve(self, task_id: str) -> str:
         """Accepts a full id, 'last', or a unique prefix."""

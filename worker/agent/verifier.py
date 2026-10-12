@@ -1,0 +1,101 @@
+"""Independent verification of a task's outcome.
+
+The verifier trusts nothing the tools reported: it opens its own HTTP client, re-reads the source
+document from disk, and compares what the company app actually stores with what the task meant to
+write. Verdict precedence: inconclusive → missing → duplicate → mismatch → verified.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from worker.config import Config
+from worker.domain import INVOICE_FIELDS, grounded, invoice_diff, norm_vendor
+from worker.schemas import Check, TaskState, Verification
+from worker.tools.files import DocumentError, load_text, resolve_document, scan_documents
+
+READ_TRIES = 2
+
+
+def read_app(cfg: Config, path: str, params: dict[str, Any] | None = None) -> tuple[int | None, Any]:
+    """GET from the company app with a fresh client. Returns (status, json), or (None, error text)."""
+    last = ""
+    with httpx.Client(base_url=cfg.app.base_url, timeout=cfg.budgets.tool_timeout_s) as http:
+        for _ in range(READ_TRIES):
+            try:
+                r = http.get(path, params=params)
+            except httpx.HTTPError as exc:
+                last = f"{type(exc).__name__}: {exc}"
+                continue
+            if r.status_code >= 500:
+                last = f"HTTP {r.status_code}"
+                continue
+            if r.status_code >= 400:
+                return r.status_code, None
+            try:
+                return r.status_code, r.json()
+            except ValueError:
+                last = "response is not JSON"
+    return None, last
+
+
+def _verdict(checks: list[Check], *, missing: bool = False, duplicate: bool = False) -> Verification:
+    if missing:
+        verdict = "missing"
+    elif duplicate:
+        verdict = "duplicate"
+    elif any(not c.passed for c in checks):
+        verdict = "mismatch"
+    else:
+        verdict = "verified"
+    return Verification(verdict=verdict, checks=checks)
+
+
+def _source_checks(facts: dict[str, Any], cfg: Config) -> list[Check]:
+    try:
+        text = load_text(resolve_document(facts["source_path"], cfg), cfg)
+    except (KeyError, DocumentError) as exc:
+        return [Check(name="source document re-read", passed=False, note=str(exc))]
+    return [Check(name=f"document shows {key}", passed=grounded(snippet, text), expected=snippet,
+                  actual="found in the document" if grounded(snippet, text) else "not in the document")
+            for key, snippet in facts.get("evidence", {}).items()]
+
+
+def _latest_check(selection: dict[str, Any], cfg: Config) -> list[Check]:
+    if selection.get("how") != "latest by invoice date":
+        return []
+    docs, _ = scan_documents(cfg)
+    vendor = norm_vendor(selection.get("vendor") or "")
+    newer = [d for d in docs if d.vendor and norm_vendor(d.vendor) == vendor and d.invoice_date
+             and d.invoice_date > (selection.get("invoice_date") or "")]
+    return [Check(name="no newer readable invoice from this vendor", passed=not newer,
+                  expected=f"{selection.get('invoice_number')} ({selection.get('invoice_date')}) is the latest",
+                  actual=", ".join(f"{d.invoice_number} ({d.invoice_date})" for d in newer) or "none newer")]
+
+
+def verify_invoice_entry(state: TaskState, cfg: Config) -> Verification:
+    facts = state.facts
+    inv = facts.get("invoice")
+    if not inv:
+        return _verdict([Check(name="invoice extracted", passed=False, note="no extracted invoice")], missing=True)
+    checks = _source_checks(facts, cfg) + _latest_check(facts.get("selection") or {}, cfg)
+
+    code, body = read_app(cfg, "/api/invoices",
+                          {"vendor": inv["vendor"], "invoice_number": inv["invoice_number"]})
+    if code is None or body is None:
+        checks.append(Check(name="company app readable", passed=False, note=f"{code or ''} {body or ''}".strip()))
+        return Verification(verdict="inconclusive", checks=checks)
+    hits = [r for r in body["invoices"] if norm_vendor(r["vendor"]) == norm_vendor(inv["vendor"])
+            and r["invoice_number"].upper() == inv["invoice_number"].upper()]
+    checks.append(Check(name="record exists in the company app", passed=bool(hits),
+                        expected=f"{inv['vendor']} {inv['invoice_number']}", actual=f"{len(hits)} record(s)"))
+    if not hits:
+        return _verdict(checks, missing=True)
+    checks.append(Check(name="exactly one record", passed=len(hits) == 1, expected=1, actual=len(hits)))
+    record = hits[0]
+    diff = invoice_diff(inv, record)
+    checks += [Check(name=f"stored {f}", passed=f not in diff, expected=inv.get(f), actual=record.get(f))
+               for f in INVOICE_FIELDS]
+    return _verdict(checks, duplicate=len(hits) > 1)
