@@ -52,11 +52,17 @@ def request(ctx: ToolContext, method: str, path: str, **kw) -> tuple[httpx.Respo
     return r, ToolError(type="invalid_input", message=f"{code}: {_detail(r)}")
 
 
+def same_invoice(record: dict, vendor: str, number: str) -> bool:
+    """Same vendor (normalised) and same invoice number (case-insensitive)."""
+    return (norm_vendor(record["vendor"]) == norm_vendor(vendor)
+            and record["invoice_number"].strip().upper() == number.strip().upper())
+
+
 def find_exact(ctx: ToolContext, vendor: str, number: str) -> tuple[dict | None, ToolError | None]:
-    r, err = request(ctx, "GET", "/api/invoices", params={"vendor": vendor, "invoice_number": number})
+    r, err = request(ctx, "GET", "/api/invoices", params={"vendor": vendor})
     if err:
         return None, err
-    hits = [i for i in r.json()["invoices"] if norm_vendor(i["vendor"]) == norm_vendor(vendor)]
+    hits = [i for i in r.json()["invoices"] if same_invoice(i, vendor, number)]
     return (hits[0] if hits else None), None
 
 

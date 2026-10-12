@@ -14,6 +14,7 @@ import httpx
 from worker.config import Config
 from worker.domain import INVOICE_FIELDS, grounded, invoice_diff, norm_vendor
 from worker.schemas import Check, TaskState, Verification
+from worker.tools.company_app import same_invoice
 from worker.tools.files import DocumentError, load_text, resolve_document, scan_documents
 
 READ_TRIES = 2
@@ -82,13 +83,12 @@ def verify_invoice_entry(state: TaskState, cfg: Config) -> Verification:
         return _verdict([Check(name="invoice extracted", passed=False, note="no extracted invoice")], missing=True)
     checks = _source_checks(facts, cfg) + _latest_check(facts.get("selection") or {}, cfg)
 
-    code, body = read_app(cfg, "/api/invoices",
-                          {"vendor": inv["vendor"], "invoice_number": inv["invoice_number"]})
+    # Query by vendor only and match the number here, so case variants count as duplicates.
+    code, body = read_app(cfg, "/api/invoices", {"vendor": inv["vendor"]})
     if code is None or body is None:
         checks.append(Check(name="company app readable", passed=False, note=f"{code or ''} {body or ''}".strip()))
         return Verification(verdict="inconclusive", checks=checks)
-    hits = [r for r in body["invoices"] if norm_vendor(r["vendor"]) == norm_vendor(inv["vendor"])
-            and r["invoice_number"].upper() == inv["invoice_number"].upper()]
+    hits = [r for r in body["invoices"] if same_invoice(r, inv["vendor"], inv["invoice_number"])]
     checks.append(Check(name="record exists in the company app", passed=bool(hits),
                         expected=f"{inv['vendor']} {inv['invoice_number']}", actual=f"{len(hits)} record(s)"))
     if not hits:
