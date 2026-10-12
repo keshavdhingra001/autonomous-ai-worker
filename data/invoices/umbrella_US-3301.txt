@@ -1,0 +1,18 @@
+UMBRELLA SUPPLIES
+77 Raccoon Street, Midwest City
+----------------------------------------------------------------
+INVOICE
+Invoice Number: US-3301
+Invoice Date:   2026-09-20
+Due Date:       2026-10-20
+Bill To: Centralign Demo Co., 14 Harbour Road, Pune
+
+Description                     Qty    Unit Price     Line Total
+Lab gloves (boxes)              200         10.00       2,000.00
+----------------------------------------------------------------
+Subtotal:                                               2,000.00
+Tax (8%):                                                 160.00
+Total Due:                                          USD 2,260.00
+
+Thank you for your business.
+SYNTHETIC TEST DOCUMENT - not a real invoice.

@@ -1,0 +1,18 @@
+STARK LOGISTICS
+3 Dock Road, Port Vale
+----------------------------------------------------------------
+INVOICE
+Invoice Number: SL-120
+Invoice Date:   2026-07-01
+Due Date:       2026-07-31
+Bill To: Centralign Demo Co., 14 Harbour Road, Pune
+
+Description                     Qty    Unit Price     Line Total
+Freight (pallets)                 8         75.00         600.00
+----------------------------------------------------------------
+Subtotal:                                                 600.00
+Tax:                                                       40.00
+Total Due:                                            USD 640.00
+
+Thank you for your business.
+SYNTHETIC TEST DOCUMENT - not a real invoice.

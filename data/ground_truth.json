@@ -1,0 +1,86 @@
+{
+  "acme_corp_INV-1041.pdf": {
+    "vendor": "Acme Corp",
+    "invoice_number": "INV-1041",
+    "amount": "3180.00",
+    "currency": "USD",
+    "invoice_date": "2026-08-14",
+    "due_date": "2026-09-13",
+    "case": "older Acme Corp invoice (must NOT be picked as latest)",
+    "issues": []
+  },
+  "acme_corp_INV-1057.pdf": {
+    "vendor": "Acme Corp",
+    "invoice_number": "INV-1057",
+    "amount": "4250.00",
+    "currency": "USD",
+    "invoice_date": "2026-09-28",
+    "due_date": "2026-10-28",
+    "case": "happy path: latest Acme Corp invoice",
+    "issues": []
+  },
+  "acme_industries_AI-7781.txt": {
+    "vendor": "Acme Industries",
+    "invoice_number": "AI-7781",
+    "amount": "1920.00",
+    "currency": "USD",
+    "invoice_date": "2026-09-30",
+    "due_date": "2026-10-30",
+    "case": "second vendor matching 'Acme' -> clarification",
+    "issues": []
+  },
+  "globex_GX-2210.txt": {
+    "vendor": "Globex Ltd",
+    "invoice_number": "GX-2210",
+    "amount": "2980.50",
+    "currency": "USD",
+    "invoice_date": "2026-09-30",
+    "due_date": "2026-10-30",
+    "case": "messy layout: different labels, distractor amounts, two dates on one line",
+    "issues": []
+  },
+  "initech_IN-559.pdf": {
+    "vendor": "Initech Solutions",
+    "invoice_number": "IN-559",
+    "amount": "1380.00",
+    "currency": "USD",
+    "invoice_date": "2026-09-15",
+    "due_date": null,
+    "case": "no due date and no payment terms -> clarification",
+    "issues": [
+      "missing due_date"
+    ]
+  },
+  "umbrella_US-3301.txt": {
+    "vendor": "Umbrella Supplies",
+    "invoice_number": "US-3301",
+    "amount": "2260.00",
+    "currency": "USD",
+    "invoice_date": "2026-09-20",
+    "due_date": "2026-10-20",
+    "case": "subtotal + tax != total -> clarification",
+    "issues": [
+      "subtotal + tax != total"
+    ]
+  },
+  "zenith_ZT-0912.pdf": {
+    "vendor": "Zenith Traders",
+    "invoice_number": "ZT-0912",
+    "amount": "18500.00",
+    "currency": "USD",
+    "invoice_date": "2026-10-02",
+    "due_date": "2026-11-01",
+    "case": "amount above approval threshold -> approval gate",
+    "issues": []
+  },
+  "stark_SL-120.txt": {
+    "vendor": "Stark Logistics",
+    "invoice_number": "SL-120",
+    "amount": "640.00",
+    "currency": "USD",
+    "invoice_date": "2026-07-01",
+    "due_date": "2026-07-31",
+    "case": "older readable Stark invoice (newer one is corrupt)",
+    "issues": []
+  }
+}

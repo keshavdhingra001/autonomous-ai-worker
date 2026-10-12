@@ -1,0 +1,18 @@
+From: Globex Ltd
+Accounts Receivable | billing@globex.example | +1 555 0100
+Statement / Invoice #GX-2210
+
+Bill Date: Sep 30, 2026        Payment Due: 30 Oct 2026
+Customer: Centralign Demo Co. (acct 7731)
+
+Previous balance ................. $1,000.00
+Payment received, thank you ...... -$1,000.00
+
+Current charges
+  Consulting, 12 h @ 175.00 ........ 2,100.00
+  Travel ............................ 660.50
+Subtotal 2,760.50
+Sales tax 220.00
+Balance Due: $2,980.50
+Please pay by the due date. Late fee 1.5%/month.
+SYNTHETIC TEST DOCUMENT - not a real invoice.

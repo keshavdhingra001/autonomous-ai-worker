@@ -1,0 +1,18 @@
+ACME INDUSTRIES
+9 Foundry Lane, Shelbyville
+----------------------------------------------------------------
+INVOICE
+Invoice Number: AI-7781
+Invoice Date:   2026-09-30
+Due Date:       2026-10-30
+Bill To: Centralign Demo Co., 14 Harbour Road, Pune
+
+Description                     Qty    Unit Price     Line Total
+Hydraulic hose                   60         30.00       1,800.00
+----------------------------------------------------------------
+Subtotal:                                               1,800.00
+Tax:                                                      120.00
+Total Due:                                          USD 1,920.00
+
+Thank you for your business.
+SYNTHETIC TEST DOCUMENT - not a real invoice.
