@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from worker.agent.verifier import verify_invoice_entry
+from worker.agent.verifier import verify_invoice_entry, verify_mark_paid
 from worker.config import Config
 from worker.schemas import Step, TaskSpec, TaskState, Verification
 
@@ -54,6 +54,25 @@ def _describe_invoice_entry(state: TaskState) -> str:
             f"verified against the app and the source document")
 
 
+def _mark_paid_plan(spec: TaskSpec) -> list[Step]:
+    search = {"vendor": spec.vendor, "pick": "latest"}
+    if spec.invoice_number:
+        search["invoice_number"] = spec.invoice_number
+    return [
+        Step(id="s1", tool="app_search", args=search,
+             purpose=f"find the {'requested' if spec.invoice_number else 'latest'} {spec.vendor} invoice in the app"),
+        Step(id="s2", tool="app_update", args={"id": ref("s1.id"), "changes": {"status": "paid"}},
+             purpose="mark it as paid"),
+    ]
+
+
+def _describe_mark_paid(state: TaskState) -> str:
+    t, f = state.facts.get("target_record", {}), state.facts
+    return (f"{t.get('vendor')} {t.get('invoice_number')} (record #{t.get('id')}, {t.get('amount')} "
+            f"{t.get('currency')}) is marked paid in the company app: {f.get('write_outcome')}; "
+            f"verified against the app")
+
+
 INTENTS: dict[str, IntentDef] = {
     "process_invoice": IntentDef(
         name="process_invoice",
@@ -64,5 +83,14 @@ INTENTS: dict[str, IntentDef] = {
         template=_process_invoice_plan,
         verify=verify_invoice_entry,
         describe=_describe_invoice_entry,
+    ),
+    "mark_invoice_paid": IntentDef(
+        name="mark_invoice_paid",
+        description="mark a vendor's invoice that is already in the company app as paid",
+        required_params=("vendor",),
+        required_tools=("app_update",),
+        template=_mark_paid_plan,
+        verify=verify_mark_paid,
+        describe=_describe_mark_paid,
     ),
 }

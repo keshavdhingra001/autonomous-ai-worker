@@ -7,6 +7,7 @@ import pytest
 from dotenv import dotenv_values
 from pydantic import SecretStr
 
+from tests.conftest import ACME_1057
 from worker.agent.executor import Worker
 from worker.config import ROOT
 from worker.llm.client import LLMClient
@@ -48,3 +49,15 @@ def test_live_critic_supports_correct_values(live_cfg, app_server):
     assert state.status == FinalStatus.SUCCESS, f"{state.reason}\nnotes: {state.notes}"
     critic = state.facts["critic"]
     assert critic and all(v["supported"] for v in critic["verdicts"]), critic
+
+
+def test_live_mark_paid(live_cfg, app_server):
+    record = app_server.create(**ACME_1057).json()
+    w = Worker(live_cfg, llm=LLMClient(live_cfg))
+    state = w.start("Mark the latest Acme Corp invoice as paid")
+    assert state.status == FinalStatus.NEEDS_INPUT and state.pending.kind == "approval", state.reason
+    assert state.spec.intent == "mark_invoice_paid" and state.spec.source == "llm", state.notes
+    state = w.answer(state.task_id, "approve")
+    assert state.status == FinalStatus.SUCCESS, f"{state.reason}\nnotes: {state.notes}"
+    stored = app_server.invoices()[0]
+    assert (stored["id"], stored["status"]) == (record["id"], "paid")

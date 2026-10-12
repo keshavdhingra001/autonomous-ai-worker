@@ -13,7 +13,7 @@ import httpx
 
 from worker.config import Config
 from worker.domain import INVOICE_FIELDS, grounded, invoice_diff, norm_vendor
-from worker.schemas import Check, TaskState, Verification
+from worker.schemas import Check, TaskSpec, TaskState, Verification
 from worker.tools.company_app import same_invoice
 from worker.tools.files import DocumentError, load_text, resolve_document, scan_documents
 
@@ -99,3 +99,50 @@ def verify_invoice_entry(state: TaskState, cfg: Config) -> Verification:
     checks += [Check(name=f"stored {f}", passed=f not in diff, expected=inv.get(f), actual=record.get(f))
                for f in INVOICE_FIELDS]
     return _verdict(checks, duplicate=len(hits) > 1)
+
+
+def _target_checks(spec: TaskSpec | None, target: dict[str, Any], cfg: Config) -> tuple[list[Check], bool]:
+    """Was the selected record the one the request meant? Returns (checks, app readable)."""
+    if spec and spec.invoice_number:
+        return [Check(name="selected the requested invoice number",
+                      passed=target["invoice_number"].strip().upper() == spec.invoice_number.strip().upper(),
+                      expected=spec.invoice_number, actual=target["invoice_number"])], True
+    code, body = read_app(cfg, "/api/invoices", {"vendor": target["vendor"]})
+    if code is None or body is None:
+        return [Check(name="company app readable", passed=False, note=f"{code or ''} {body or ''}".strip())], False
+    key = (target["invoice_date"], target["id"])  # the app's own order: newest invoice date, then newest id
+    newer = [r for r in body["invoices"] if norm_vendor(r["vendor"]) == norm_vendor(target["vendor"])
+             and (r["invoice_date"], r["id"]) > key]
+    return [Check(name="no newer record from this vendor in the app", passed=not newer,
+                  expected=f"#{target['id']} {target['invoice_number']} ({target['invoice_date']}) is the latest",
+                  actual=", ".join(f"#{r['id']} {r['invoice_number']} ({r['invoice_date']})" for r in newer)
+                  or "none newer")], True
+
+
+def verify_mark_paid(state: TaskState, cfg: Config) -> Verification:
+    facts = state.facts
+    target = facts.get("target_record")
+    if not target:
+        return Verification(verdict="inconclusive", checks=[Check(
+            name="target record selected", passed=False,
+            note="no record was selected with app_search; cannot tell which invoice was meant")])
+    checks, readable = _target_checks(state.spec, target, cfg)
+    if not readable:
+        return Verification(verdict="inconclusive", checks=checks)
+    checks.append(Check(name="the selected record is the one updated", passed=facts.get("record_id") == target["id"],
+                        expected=target["id"], actual=facts.get("record_id")))
+
+    code, record = read_app(cfg, f"/api/invoices/{target['id']}")
+    if code == 404:
+        checks.append(Check(name="record exists in the company app", passed=False, expected=f"#{target['id']}",
+                            actual="not found"))
+        return _verdict(checks, missing=True)
+    if code is None or record is None:
+        checks.append(Check(name="company app readable", passed=False, note=f"{code or ''} {record or ''}".strip()))
+        return Verification(verdict="inconclusive", checks=checks)
+    checks.append(Check(name="status is paid", passed=record.get("status") == "paid", expected="paid",
+                        actual=record.get("status")))
+    diff = invoice_diff(target, record)
+    checks += [Check(name=f"{f} unchanged", passed=f not in diff, expected=target.get(f), actual=record.get(f))
+               for f in INVOICE_FIELDS]
+    return _verdict(checks)
