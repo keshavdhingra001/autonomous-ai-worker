@@ -10,6 +10,7 @@ import os
 import tomllib
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, SecretStr
@@ -62,18 +63,20 @@ class ProviderCfg(_Strict):
     roles: list[str]
     api_key_env: str | None = None
     timeout_s: float | None = None
+    local: bool = False         # a model server you run yourself (Ollama, LM Studio): its key is optional
     api_key: SecretStr | None = None
 
     @property
     def enabled(self) -> bool:
         if not self.base_url:
             return False
-        return self.api_key_env is None or self.api_key is not None
+        return self.local or self.api_key_env is None or self.api_key is not None
 
 
 class LLMCfg(_Strict):
     critic_enabled: bool
     max_critic_calls: int
+    prefer: Literal["cloud", "local"]
     providers: list[ProviderCfg]
 
 
@@ -104,6 +107,11 @@ def load_config(path: Path | None = None, env_file: Path | None = ROOT / ".env")
 
     if "CRITIC_ENABLED" in os.environ:
         cfg.llm.critic_enabled = _truthy(os.environ["CRITIC_ENABLED"])
+    prefer = os.environ.get("LLM_PREFER", "").strip().lower()
+    if prefer:
+        if prefer not in ("cloud", "local"):
+            raise ValueError(f"LLM_PREFER must be 'cloud' or 'local', not {os.environ['LLM_PREFER']!r}")
+        cfg.llm.prefer = prefer
     for p in cfg.llm.providers:
         prefix = p.name.upper()
         p.base_url = os.environ.get(f"{prefix}_BASE_URL", p.base_url).rstrip("/")

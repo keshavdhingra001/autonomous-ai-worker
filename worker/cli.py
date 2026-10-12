@@ -24,7 +24,7 @@ from rich.table import Table
 from worker.agent.executor import Worker
 from worker.agent.state import RunStore
 from worker.config import Config, load_config
-from worker.llm.client import LLMClient
+from worker.llm.client import LLMClient, provider_order
 from worker.schemas import FinalStatus, TaskState
 from worker.tools.files import SUPPORTED
 
@@ -240,14 +240,18 @@ def _model_listed(model: str, ids: list[str]) -> bool:
 def _check_provider(p) -> tuple[str, str]:
     if not p.base_url:
         return "off", f"no base URL (set {p.name.upper()}_BASE_URL to enable)"
-    if p.api_key_env and p.api_key is None:
+    if p.api_key_env and p.api_key is None and not p.local:
         return "off", f"no {p.api_key_env} in .env"
     headers = {"Authorization": f"Bearer {p.api_key.get_secret_value()}"} if p.api_key else {}
     try:
         r = httpx.get(f"{p.base_url}/models", headers=headers, timeout=10)
     except httpx.HTTPError as exc:
+        if p.local:
+            return "fail", f"nothing answering at {p.base_url}: is the server running? ({type(exc).__name__})"
         return "fail", f"unreachable: {type(exc).__name__}"
     if r.status_code in (401, 403):
+        if p.api_key is None:
+            return "fail", f"the server wants a key (HTTP {r.status_code}); set {p.api_key_env or 'one'} in .env"
         return "fail", f"key rejected (HTTP {r.status_code}); check {p.api_key_env}"
     if r.status_code != 200:
         return "warn", f"GET /models returned HTTP {r.status_code}"
@@ -257,7 +261,8 @@ def _check_provider(p) -> tuple[str, str]:
         return "warn", "GET /models returned an unexpected body"
     if _model_listed(p.model, ids):
         return "ok", f"{p.model} available ({', '.join(p.roles)})"
-    return "warn", f"model {p.model!r} not listed ({len(ids)} models); check {p.name.upper()}_MODEL"
+    listed = f": {', '.join(ids[:5])}{', …' if len(ids) > 5 else ''}" if p.local and ids else f" ({len(ids)} models)"
+    return "warn", f"model {p.model!r} not listed{listed}; check {p.name.upper()}_MODEL"
 
 
 def cmd_doctor(args, cfg: Config) -> int:
@@ -294,8 +299,13 @@ def cmd_doctor(args, cfg: Config) -> int:
         rows.append((f"llm: {p.name}", level, detail))
         if level == "ok":
             enabled.append(p)
-    if not any("critic" not in p.roles for p in enabled):
+    if not any(set(p.roles) - {"critic"} for p in enabled):
         rows.append(("llm", "warn", "no model available: rule-based understanding, planning and extraction only"))
+    else:
+        flip = "local" if cfg.llm.prefer == "cloud" else "cloud"
+        up = {p.name for p in enabled}
+        order = " → ".join(p.name for p in provider_order(cfg) if p.name in up)
+        rows.append(("llm order", "ok", f"{cfg.llm.prefer} first: {order} (LLM_PREFER={flip} to flip)"))
     if cfg.llm.critic_enabled:
         critics = [p.name for p in enabled if "critic" in p.roles]
         rows.append(("critic", "ok" if critics else "warn",
@@ -353,9 +363,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    cfg = load_config()
     try:
-        return args.func(args, cfg)
+        return args.func(args, load_config())
     except (KeyError, ValueError) as exc:
         console.print(f"[red]error:[/] {esc(exc.args[0] if exc.args else exc)}")
         return 1

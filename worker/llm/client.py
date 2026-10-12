@@ -1,10 +1,13 @@
-"""One client for every OpenAI-compatible chat API (Gemini, Groq, OpenRouter, Ollama).
+"""One client for every OpenAI-compatible chat API (Gemini, Groq, OpenRouter, Ollama, LM Studio).
 
 The model only ever advises: replies must be a JSON object that validates against a pydantic schema,
-and every caller has a deterministic fallback for `LLMUnavailable`. Per provider:
+and every caller has a deterministic fallback for `LLMUnavailable`. Providers are asked in config
+order, the preferred group first (`prefer` / LLM_PREFER: cloud or local). Per provider:
 
-  timeout / connection error  → next provider
-  429                         → wait and retry once if Retry-After ≤ 10 s, else next provider
+  timeout                     → next provider
+  connection error            → next provider, and skip this one for 30 s (e.g. a local server that is off)
+  429                         → wait and retry once if Retry-After ≤ 10 s, else next provider, and skip this
+                                one for Retry-After seconds (60 s if not given, at most 15 min)
   5xx                         → retry once after 1 s, else next provider
   401 / 403 / 404             → next provider, and skip this one for the rest of the process
   reply not valid JSON/schema → one repair turn with the validation error, then next provider
@@ -31,7 +34,11 @@ from worker.config import Config, ProviderCfg
 from worker.schemas import TaskState
 
 MAX_RETRY_AFTER_S = 10.0
+REST_RATE_LIMITED_S = 60.0
+MAX_REST_S = 900.0
+REST_UNREACHABLE_S = 30.0
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
+_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)  # reasoning that some local models put in the reply
 
 
 class LLMUnavailable(Exception):
@@ -44,7 +51,7 @@ class _ProviderFailed(Exception):
 
 def parse_json(raw: str) -> Any:
     """The JSON object in a model reply, tolerating code fences and text around it."""
-    text = _FENCE.sub("", raw.strip())
+    text = _FENCE.sub("", _THINK.sub("", raw).strip())
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("no JSON object in the reply")
@@ -64,24 +71,38 @@ def _short_error(exc: Exception) -> str:
     return str(exc)[:300]
 
 
+def provider_order(cfg: Config) -> list[ProviderCfg]:
+    """The enabled providers in the order they are asked: the preferred group first, config order within."""
+    local_first = cfg.llm.prefer == "local"
+    return sorted((p for p in cfg.llm.providers if p.enabled), key=lambda p: p.local != local_first)
+
+
 class LLMClient:
-    """Process-wide: holds the HTTP client, the cache, and which providers have been ruled out."""
+    """Process-wide: holds the HTTP client, the cache, and which providers are ruled out or resting."""
 
     def __init__(self, cfg: Config, *, offline: bool = False, transport: httpx.BaseTransport | None = None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
         self.cfg = cfg
         self.offline = offline
-        self.providers = [p for p in cfg.llm.providers if p.enabled]
+        self.providers = provider_order(cfg)
         self.disabled: dict[str, str] = {}
+        self.resting: dict[str, float] = {}  # provider -> clock() time until which it is skipped
         self.sleep = sleep
+        self.clock = clock
         self.http = httpx.Client(transport=transport)
         self.cache_dir = cfg.paths.llm_cache_dir
 
     def session(self, state: TaskState, log_dir: Path, trace) -> LLMSession:
         return LLMSession(self, state, log_dir, trace)
 
+    def usable(self, p: ProviderCfg) -> bool:
+        return p.name not in self.disabled and self.resting.get(p.name, 0.0) <= self.clock()
+
     def has_role(self, role: str) -> bool:
-        return any(role in p.roles and p.name not in self.disabled for p in self.providers)
+        return any(role in p.roles and self.usable(p) for p in self.providers)
+
+    def rest(self, name: str, seconds: float) -> None:
+        self.resting[name] = self.clock() + min(seconds, MAX_REST_S)
 
     # --- cache ----------------------------------------------------------------------------
 
@@ -112,6 +133,7 @@ class LLMSession:
         self.state = state
         self.log_dir = log_dir
         self.trace = trace
+        self.waited_s = 0.0  # time spent waiting on providers; the task's time limit does not count it
 
     def _budget(self, role: str) -> tuple[str, int]:
         if role == "critic":
@@ -141,11 +163,14 @@ class LLMSession:
         if self.client.offline:
             raise LLMUnavailable("offline mode and no cached reply for this prompt")
 
-        candidates = [p for p in self.client.providers if role in p.roles and p.name not in self.client.disabled]
+        candidates = [p for p in self.client.providers if role in p.roles and self.client.usable(p)]
         if avoid:
             candidates.sort(key=lambda p: p.name == avoid)  # prefer a different provider, keep it as fallback
         if not candidates:
-            raise LLMUnavailable(f"no model provider available for {role!r}")
+            resting = [p.name for p in self.client.providers if role in p.roles and p.name in self.client.resting
+                       and p.name not in self.client.disabled]
+            why = f" ({', '.join(resting)} rate limited or unreachable, skipped for now)" if resting else ""
+            raise LLMUnavailable(f"no model provider available for {role!r}{why}")
         errors = []
         for p in candidates:
             try:
@@ -195,9 +220,14 @@ class LLMSession:
                 r = self.client.http.post(f"{p.base_url}/chat/completions", json=body, headers=headers,
                                           timeout=timeout)
             except httpx.HTTPError as exc:
-                kind = "timeout" if isinstance(exc, httpx.TimeoutException) else "connection error"
+                timed_out = isinstance(exc, httpx.TimeoutException)
+                kind = "timeout" if timed_out else "connection error"
                 self._fail(role, p, entry, t0, kind)
+                if not timed_out:
+                    self._rest(p, REST_UNREACHABLE_S, kind)
                 raise _ProviderFailed(kind) from None
+            finally:
+                self.waited_s += time.monotonic() - t0
             entry.update(status=r.status_code, latency_ms=round((time.monotonic() - t0) * 1000),
                          reply=r.text[:20_000])
             if r.status_code == 200:
@@ -216,7 +246,9 @@ class LLMSession:
                 wait = _retry_after(r)
                 if attempt == 1 and wait is not None and wait <= MAX_RETRY_AFTER_S:
                     self.client.sleep(wait)
+                    self.waited_s += wait
                     continue
+                self._rest(p, wait if wait is not None else REST_RATE_LIMITED_S, "rate limited")
                 raise _ProviderFailed("rate limited")
             if r.status_code >= 500:
                 if attempt == 1:
@@ -231,6 +263,10 @@ class LLMSession:
                 raise _ProviderFailed(hint)
             raise _ProviderFailed(f"HTTP {r.status_code}: {r.text[:200]}")
         raise _ProviderFailed("retries exhausted")
+
+    def _rest(self, p: ProviderCfg, seconds: float, why: str) -> None:
+        self.client.rest(p.name, seconds)
+        self.trace.emit("llm_provider_resting", provider=p.name, reason=why, seconds=round(min(seconds, MAX_REST_S)))
 
     def _fail(self, role: str, p: ProviderCfg, entry: dict, t0: float, error: str) -> None:
         entry.setdefault("latency_ms", round((time.monotonic() - t0) * 1000))

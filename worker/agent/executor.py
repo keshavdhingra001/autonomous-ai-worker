@@ -183,8 +183,14 @@ class Worker:
             write_report(state, self.cfg, self.store.dir(state.task_id))
         return state
 
+    @staticmethod
+    def _deadline(run: _Run) -> float:
+        """Waiting on model replies does not count: those calls have their own count limit and timeouts,
+        so a slow local model makes a task slower instead of failing it."""
+        return run.deadline + getattr(run.ctx.llm, "waited_s", 0.0)
+
     def _check_deadline(self, run: _Run) -> None:
-        if time.monotonic() > run.deadline:
+        if time.monotonic() > self._deadline(run):
             raise BudgetExceeded(f"time limit of {self.cfg.budgets.task_timeout_s:g}s for one run reached")
 
     def _finish(self, state: TaskState, trace: Trace, status: FinalStatus, reason: str) -> None:
@@ -359,7 +365,7 @@ class Worker:
             if result.status != "error" or not (err.retryable and may_retry) or attempt >= b.max_retries:
                 return result
             delay = backoff[min(attempt - 1, len(backoff) - 1)] * random.uniform(1.0, 1.2)
-            if time.monotonic() + delay > run.deadline:
+            if time.monotonic() + delay > self._deadline(run):
                 return result
             run.trace.emit("retry", step=step.id, after=err.type, next_attempt=attempt + 1, delay_s=round(delay, 3))
             time.sleep(delay)

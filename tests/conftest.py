@@ -15,9 +15,11 @@ import uvicorn
 from company_app.server import create_app
 from worker.config import ROOT, load_config
 
+PROVIDERS = ("GEMINI", "GROQ", "OPENROUTER", "OLLAMA", "LMSTUDIO")
 ENV_VARS = (
-    "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_BASE_URL",
-    "CRITIC_ENABLED", "COMPANY_APP_URL",
+    "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "LMSTUDIO_API_KEY",
+    *(f"{p}_{suffix}" for p in PROVIDERS for suffix in ("BASE_URL", "MODEL")),
+    "CRITIC_ENABLED", "LLM_PREFER", "COMPANY_APP_URL",
 )
 
 

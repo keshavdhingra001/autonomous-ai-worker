@@ -17,7 +17,7 @@ max_replans = 2
 max_retries = 3             # attempts per step for retryable errors
 retry_backoff_s = [0.5, 1.0, 2.0]
 tool_timeout_s = 10.0       # HTTP calls to the company app
-task_timeout_s = 180.0      # wall clock for one run of the loop
+task_timeout_s = 180.0      # wall clock for one run of the loop, not counting waits for model replies
 max_llm_calls = 8           # network LLM calls per task (cache hits are free)
 llm_timeout_s = 45.0
 
@@ -34,10 +34,12 @@ default_currency = "USD"
 [llm]
 critic_enabled = false      # override with CRITIC_ENABLED=1
 max_critic_calls = 2
+prefer = "cloud"            # "cloud" or "local": which group is asked first; override with LLM_PREFER
 
-# Providers are tried in order for each role. A provider is active only when its key
-# (or, for keyless ones, its base URL) is set. Model and base URL can be overridden
-# with <NAME>_MODEL / <NAME>_BASE_URL environment variables.
+# Providers are tried in order for each role: the preferred group (cloud or local) first, each
+# group in the order below. A cloud provider is active when its key is set, a local one (a model
+# server you run yourself) when its base URL is set. Model and base URL can be overridden with
+# <NAME>_MODEL / <NAME>_BASE_URL environment variables.
 [[llm.providers]]
 name = "gemini"
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -61,7 +63,17 @@ roles = ["understand", "plan", "extract"]
 
 [[llm.providers]]
 name = "ollama"
-base_url = ""               # set OLLAMA_BASE_URL to enable (runs on another machine)
+base_url = ""               # set OLLAMA_BASE_URL to enable, e.g. http://localhost:11434/v1
 model = "qwen2.5:3b"
-roles = ["critic"]
+roles = ["understand", "plan", "extract", "critic"]
+local = true
+timeout_s = 90.0            # CPU inference is slow, and the first call also loads the model
+
+[[llm.providers]]
+name = "lmstudio"
+base_url = ""               # set LMSTUDIO_BASE_URL to enable, e.g. http://localhost:1234/v1
+model = "qwen2.5-3b-instruct"
+api_key_env = "LMSTUDIO_API_KEY"  # only if authentication is switched on in LM Studio
+roles = ["understand", "plan", "extract", "critic"]
+local = true
 timeout_s = 90.0

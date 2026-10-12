@@ -1,7 +1,10 @@
-"""Real model providers. Skipped unless .env has at least one key.
+"""Real model providers. Skipped unless .env (or the shell) sets at least one key or local server URL.
 
     MEM_MAX=1G scripts/capped.sh .venv/bin/pytest -m live
+    LLM_PREFER=local pytest -m live      # local model server first, cloud as backup
 """
+
+import os
 
 import pytest
 from dotenv import dotenv_values
@@ -13,10 +16,14 @@ from worker.config import ROOT
 from worker.llm.client import LLMClient
 from worker.schemas import FinalStatus
 
+# Read at import: the autouse fixture in conftest clears these from the environment of every test.
 ENV = {k: v for k, v in dotenv_values(ROOT / ".env").items() if v} if (ROOT / ".env").exists() else {}
-KEYS = ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
+ENV.update({k: v for k, v in os.environ.items() if v and k.endswith(("_API_KEY", "_BASE_URL", "_MODEL", "PREFER"))})
+SOURCES = ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")
+CRITICS = ("GROQ_API_KEY", "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")
 
-pytestmark = [pytest.mark.live, pytest.mark.skipif(not any(ENV.get(k) for k in KEYS), reason="no LLM keys in .env")]
+pytestmark = [pytest.mark.live,
+              pytest.mark.skipif(not any(ENV.get(k) for k in SOURCES), reason="no model provider in .env")]
 
 
 @pytest.fixture
@@ -26,6 +33,7 @@ def live_cfg(cfg):
         p.api_key = SecretStr(key) if key else None
         p.model = ENV.get(f"{p.name.upper()}_MODEL", p.model)
         p.base_url = ENV.get(f"{p.name.upper()}_BASE_URL", p.base_url).rstrip("/")
+    cfg.llm.prefer = ENV.get("LLM_PREFER", cfg.llm.prefer).strip().lower()
     return cfg
 
 
@@ -41,7 +49,7 @@ def test_live_run(live_cfg, app_server, request_, number):
     assert state.usage["llm_calls"] <= live_cfg.budgets.max_llm_calls
 
 
-@pytest.mark.skipif(not (ENV.get("GROQ_API_KEY") or ENV.get("OLLAMA_BASE_URL")), reason="no critic provider in .env")
+@pytest.mark.skipif(not any(ENV.get(k) for k in CRITICS), reason="no critic provider in .env")
 def test_live_critic_supports_correct_values(live_cfg, app_server):
     live_cfg.llm.critic_enabled = True
     state = Worker(live_cfg, llm=LLMClient(live_cfg)).start(

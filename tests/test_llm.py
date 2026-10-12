@@ -9,7 +9,8 @@ from pydantic import BaseModel, SecretStr
 from tests.fakes import FakeLLM
 from worker.agent.executor import Worker
 from worker.agent.state import RunStore
-from worker.llm.client import LLMClient, LLMUnavailable, parse_json
+from worker.config import load_config
+from worker.llm.client import LLMClient, LLMUnavailable, parse_json, provider_order
 from worker.schemas import FinalStatus, TaskState
 
 HAPPY = "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm"
@@ -46,10 +47,12 @@ class Script:
     def __init__(self, **queues):
         self.queues = {name: list(items) for name, items in queues.items()}
         self.requests: list[tuple[str, dict]] = []
+        self.auth: list[str | None] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         name = HOSTS[request.url.host]
         self.requests.append((name, json.loads(request.content)))
+        self.auth.append(request.headers.get("authorization"))
         item = self.queues[name].pop(0)
         if isinstance(item, Exception):
             raise item
@@ -63,9 +66,10 @@ def keyed(cfg):
     return cfg
 
 
-def session(cfg, script, offline=False, sleeps=None):
+def session(cfg, script, offline=False, sleeps=None, clock=None):
     client = LLMClient(cfg, offline=offline, transport=httpx.MockTransport(script),
-                       sleep=(sleeps.append if sleeps is not None else lambda s: None))
+                       sleep=(sleeps.append if sleeps is not None else lambda s: None),
+                       **({"clock": clock} if clock else {}))
     store = RunStore(cfg.paths.runs_dir)
     state = TaskState(task_id=store.new_task_id(), request="r", created_at="now")
     return client.session(state, store.dir(state.task_id) / "llm", store.trace(state.task_id)), state
@@ -76,6 +80,7 @@ def session(cfg, script, offline=False, sleeps=None):
 def test_parse_json_tolerates_fences_and_chatter():
     assert parse_json('```json\n{"a": 1}\n```') == {"a": 1}
     assert parse_json('Sure! Here it is: {"a": {"b": 2}} Hope that helps.') == {"a": {"b": 2}}
+    assert parse_json('<think>maybe {"a": 0}? no.</think>\n{"a": 1}') == {"a": 1}
     with pytest.raises(ValueError):
         parse_json("no json here")
 
@@ -136,6 +141,7 @@ def test_timeout_moves_to_the_next_provider(keyed):
     script = Script(gemini=[httpx.ReadTimeout("slow")], groq=[chat('{"answer": 3}')])
     s, _ = session(keyed, script)
     assert s.complete_json("plan", "sys", "u", Answer)[1] == "groq"
+    assert "gemini" not in s.client.resting  # a slow reply is not a sign the next one will be slow too
 
 
 def test_all_providers_failing_raises_unavailable(keyed):
@@ -162,6 +168,96 @@ def test_offline_mode_uses_the_cache_only(keyed):
     with pytest.raises(LLMUnavailable, match="offline"):
         offline.complete_json("plan", "sys", "other prompt", Answer)
     assert state.usage["llm_calls"] == 0
+
+
+# --- provider order, local servers, resting -------------------------------------------------
+
+def serve_locally(cfg, monkeypatch, *names):
+    for p in cfg.llm.providers:
+        if p.name in names:
+            p.base_url = f"http://{p.name}.test/v1"
+            monkeypatch.setitem(HOSTS, f"{p.name}.test", p.name)
+    return cfg
+
+
+def test_local_servers_come_after_cloud_unless_preferred(keyed, monkeypatch):
+    serve_locally(keyed, monkeypatch, "ollama", "lmstudio")
+    assert [p.name for p in provider_order(keyed)] == ["gemini", "groq", "ollama", "lmstudio"]
+    keyed.llm.prefer = "local"
+    assert [p.name for p in provider_order(keyed)] == ["ollama", "lmstudio", "gemini", "groq"]
+    s, _ = session(keyed, Script(ollama=[chat('{"answer": 1}')]))
+    assert s.complete_json("plan", "sys", "u", Answer)[1] == "ollama"
+
+
+def test_prefer_comes_from_the_environment(monkeypatch):
+    assert load_config(env_file=None).llm.prefer == "cloud"
+    monkeypatch.setenv("LLM_PREFER", " Local ")
+    assert load_config(env_file=None).llm.prefer == "local"
+    monkeypatch.setenv("LLM_PREFER", "fast")
+    with pytest.raises(ValueError, match="LLM_PREFER must be 'cloud' or 'local'"):
+        load_config(env_file=None)
+
+
+def test_local_server_key_is_optional_and_sent_when_set(cfg, monkeypatch):
+    serve_locally(cfg, monkeypatch, "lmstudio")
+    lmstudio = next(p for p in cfg.llm.providers if p.name == "lmstudio")
+    assert lmstudio.enabled and lmstudio.api_key is None
+    script = Script(lmstudio=[chat('{"answer": 1}'), chat('{"answer": 2}')])
+    s, _ = session(cfg, script)
+    assert s.complete_json("plan", "sys", "a", Answer)[1] == "lmstudio"
+    lmstudio.api_key = SecretStr("lm-token")
+    s.complete_json("plan", "sys", "b", Answer)
+    assert script.auth == [None, "Bearer lm-token"]
+
+
+def test_rate_limited_provider_rests_then_comes_back(keyed):
+    now = [0.0]
+    script = Script(gemini=[chat("", 429), chat("", 429, **{"Retry-After": "300"}), chat('{"answer": 9}')],
+                    groq=[chat('{"answer": 1}'), chat('{"answer": 2}'), chat('{"answer": 3}'), chat('{"answer": 4}')])
+    s, state = session(keyed, script, clock=lambda: now[0])
+    assert s.complete_json("plan", "sys", "a", Answer)[1] == "groq"
+    assert s.complete_json("plan", "sys", "b", Answer)[1] == "groq"  # gemini is not asked while it rests
+    now[0] = 61.0  # 60 s by default
+    assert s.complete_json("plan", "sys", "c", Answer)[1] == "groq"  # asked again; now it says 300 s
+    now[0] = 300.0
+    assert s.complete_json("plan", "sys", "d", Answer)[1] == "groq"
+    now[0] = 362.0
+    assert s.complete_json("plan", "sys", "e", Answer)[1] == "gemini"
+    assert [n for n, _ in script.requests] == ["gemini", "groq", "groq", "gemini", "groq", "groq", "gemini"]
+    assert state.usage["llm_calls"] == 7
+
+
+def test_unreachable_local_server_is_skipped_for_a_while(cfg, monkeypatch):
+    serve_locally(cfg, monkeypatch, "ollama", "lmstudio")
+    cfg.llm.prefer = "local"
+    script = Script(ollama=[httpx.ConnectError("refused")], lmstudio=[chat('{"answer": 1}'), chat('{"answer": 2}')])
+    s, state = session(cfg, script)
+    assert s.complete_json("plan", "sys", "a", Answer)[1] == "lmstudio"
+    assert s.complete_json("plan", "sys", "b", Answer)[1] == "lmstudio"
+    assert [n for n, _ in script.requests] == ["ollama", "lmstudio", "lmstudio"] and state.usage["llm_calls"] == 3
+
+
+def test_everything_resting_is_unavailable_and_says_why(keyed):
+    s, _ = session(keyed, Script(gemini=[chat("", 429)], groq=[chat("", 429)]))
+    with pytest.raises(LLMUnavailable, match="gemini: rate limited; groq: rate limited"):
+        s.complete_json("plan", "sys", "a", Answer)
+    assert not s.available("plan")
+    with pytest.raises(LLMUnavailable, match=r"gemini, groq rate limited or unreachable"):
+        s.complete_json("plan", "sys", "b", Answer)
+
+
+def test_time_waiting_on_models_does_not_count_against_the_time_limit(cfg, app_server):
+    cfg.budgets.task_timeout_s = 0.0
+    llm = FakeLLM({})
+    make = llm.session
+
+    def slow_session(*args):
+        s = make(*args)
+        s.waited_s = 3600.0
+        return s
+
+    llm.session = slow_session
+    assert Worker(cfg, llm=llm).start(HAPPY).status == FinalStatus.SUCCESS
 
 
 # --- the agent with a model -----------------------------------------------------------------
