@@ -37,5 +37,7 @@ line-length = 110
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "PLW1514"]  # PLW1514: text files need an explicit encoding (Windows)
 ignore = ["E501"]
+preview = true                  # PLW1514 is a preview rule;
+explicit-preview-rules = true   # no other preview rule is switched on by this

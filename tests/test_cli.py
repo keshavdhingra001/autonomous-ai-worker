@@ -1,9 +1,15 @@
 """`worker doctor`: how it reports cloud and local model providers (HTTP mocked)."""
 
+import os
+import subprocess
+import sys
+
 import httpx
 from pydantic import SecretStr
 
+from tests.conftest import ENV_VARS
 from worker import cli
+from worker.config import ROOT
 
 
 def provider(cfg, name, **changes):
@@ -61,3 +67,12 @@ def test_doctor_without_any_model(cfg, monkeypatch, capsys):
     monkeypatch.setattr(cli.httpx, "get", fake_get())
     assert cli.cmd_doctor(None, cfg) == 0
     assert "no model available" in " ".join(capsys.readouterr().out.split())
+
+
+def test_output_survives_a_console_that_cannot_show_symbols(app_server):
+    """Windows consoles and redirects often use cp1252, which has no ✓; that once crashed the CLI."""
+    env = {**os.environ, **dict.fromkeys(ENV_VARS, ""), "COMPANY_APP_URL": app_server.url, "PYTHONIOENCODING": "cp1252"}
+    r = subprocess.run([sys.executable, "-m", "worker", "doctor"], cwd=ROOT, env=env, capture_output=True, timeout=60)
+    out, err = r.stdout.decode("cp1252", "replace"), r.stderr.decode("cp1252", "replace")
+    assert r.returncode == 0 and "Traceback" not in err, err
+    assert "company app" in out and "?" in out

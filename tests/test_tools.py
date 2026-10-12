@@ -12,7 +12,7 @@ from worker.tools.extract import Extraction, finalize, rules_extract, same_value
 from worker.tools.files import load_text
 
 REG = default_registry()
-TRUTH = json.loads((ROOT / "data" / "ground_truth.json").read_text())
+TRUTH = json.loads((ROOT / "data" / "ground_truth.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture

@@ -94,7 +94,7 @@ def test_reply_is_validated_cached_and_logged(keyed):
     assert script.requests[0][1]["temperature"] == 0 and "response_format" not in script.requests[0][1]
     logs = sorted(p.name for p in s.log_dir.iterdir())
     assert logs == ["001-plan-gemini.json", "002-plan-gemini.json"]
-    assert "test-key" not in (s.log_dir / logs[0]).read_text()
+    assert "test-key" not in (s.log_dir / logs[0]).read_text(encoding="utf-8")
 
 
 def test_invalid_reply_gets_one_repair_turn(keyed):
@@ -401,7 +401,7 @@ def test_critic_agreeing_changes_nothing(critic_cfg, app_server):
     critic = state.facts["critic"]
     assert critic["provider"] == "fake" and [v["supported"] for v in critic["verdicts"]] == [True, True, True]
     assert state.facts["accepted_issues"] == [] and state.usage["critic_calls"] == 1
-    assert "## Critic check (fake)" in (critic_cfg.paths.runs_dir / state.task_id / "report.md").read_text()
+    assert "## Critic check (fake)" in (critic_cfg.paths.runs_dir / state.task_id / "report.md").read_text(encoding="utf-8")
 
 
 def test_critic_doubt_asks_the_user_before_writing(critic_cfg, app_server):

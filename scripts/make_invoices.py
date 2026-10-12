@@ -161,9 +161,9 @@ def main() -> None:
         if path.suffix == ".pdf":
             write_pdf(path, inv["lines"])
         else:
-            path.write_text("\n".join(inv["lines"]) + "\n")
+            path.write_text("\n".join(inv["lines"]) + "\n", encoding="utf-8")
         truth[inv["file"]] = {**inv["truth"], "case": inv["case"], "issues": inv.get("issues", [])}
-    (OUT.parent / "ground_truth.json").write_text(json.dumps(truth, indent=2) + "\n")
+    (OUT.parent / "ground_truth.json").write_text(json.dumps(truth, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {len(INVOICES)} documents to {OUT} and data/ground_truth.json")
 
 

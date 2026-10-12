@@ -61,7 +61,7 @@ def test_happy_path(cfg, app_server):
     assert state.verification.verdict == "verified"
     [rec] = app_server.invoices()
     assert (rec["invoice_number"], rec["amount"], rec["due_date"]) == ("INV-1057", "4250.00", "2026-10-28")
-    assert "SUCCESS" in (cfg.paths.runs_dir / state.task_id / "report.md").read_text()
+    assert "SUCCESS" in (cfg.paths.runs_dir / state.task_id / "report.md").read_text(encoding="utf-8")
 
 
 def test_no_vendor_is_asked(cfg, app_server):

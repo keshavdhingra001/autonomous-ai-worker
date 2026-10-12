@@ -225,7 +225,7 @@ def cmd_trace(args, cfg: Config) -> int:
 
 def _mem_available_gb() -> float | None:
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) / 1024 / 1024
     except OSError:
@@ -277,7 +277,7 @@ def cmd_doctor(args, cfg: Config) -> int:
     try:
         cfg.paths.runs_dir.mkdir(parents=True, exist_ok=True)
         probe = cfg.paths.runs_dir / ".write-test"
-        probe.write_text("ok")
+        probe.write_text("ok", encoding="utf-8")
         probe.unlink()
         rows.append(("runs dir", "ok", f"{cfg.paths.runs_dir} is writable"))
     except OSError as exc:
@@ -362,6 +362,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # a Windows console or a redirect may not take ✓ ▶ ■ →
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     args = build_parser().parse_args(argv)
     try:
         return args.func(args, load_config())

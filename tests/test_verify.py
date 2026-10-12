@@ -66,9 +66,9 @@ def test_source_gone_is_a_failed_check(cfg, done):
 
 
 def test_newer_invoice_from_the_same_vendor_is_caught(cfg, done):
-    text = (cfg.paths.documents_dir / "acme_industries_AI-7781.txt").read_text()
+    text = (cfg.paths.documents_dir / "acme_industries_AI-7781.txt").read_text(encoding="utf-8")
     newer = text.replace("ACME INDUSTRIES", "ACME CORP").replace("AI-7781", "INV-1099").replace("2026-09-30", "2026-10-05")
-    (cfg.paths.documents_dir / "acme_corp_INV-1099.txt").write_text(newer)
+    (cfg.paths.documents_dir / "acme_corp_INV-1099.txt").write_text(newer, encoding="utf-8")
     v = verify_invoice_entry(done, cfg)
     assert v.verdict == "mismatch" and failed(v) == {"no newer readable invoice from this vendor"}
 
