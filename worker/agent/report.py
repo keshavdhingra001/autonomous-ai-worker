@@ -9,6 +9,7 @@ from worker.config import Config
 from worker.schemas import FinalStatus, Step, TaskState
 
 _STEP_MARK = {"done": "✓", "failed": "✗", "running": "…", "pending": "·"}
+_VERDICT = {True: "supported", False: "doubted", None: "no verdict"}
 
 
 def summarize(data: dict[str, Any], limit: int = 120) -> str:
@@ -76,6 +77,12 @@ def render(state: TaskState, cfg: Config, trace_path: Path) -> str:
         out += _table(["step", "tool", "purpose", "status", "attempts", "outcome"],
                       [[s.id, s.tool, s.purpose, f"{_STEP_MARK[s.status]} {s.status}", s.attempts, step_outcome(s)]
                        for s in state.plan.steps])
+        out.append("")
+
+    if critic := state.facts.get("critic"):
+        out += [f"## Critic check ({critic['provider']})", ""]
+        out += _table(["claim", "verdict", "reason"],
+                      [[c["claim"], _VERDICT[c["supported"]], c["reason"]] for c in critic["verdicts"]])
         out.append("")
 
     if state.verification:

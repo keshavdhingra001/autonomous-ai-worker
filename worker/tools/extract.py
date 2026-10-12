@@ -7,11 +7,16 @@ validating the result is done here in plain code, the same way for every extract
 With a model available, both extractors run and are merged per field: a model value that is not in
 the document is never used (the rule-based value is used instead, with a note), and when both
 extractors found different values the user is asked before anything is written.
+
+An optional critic (a second model, preferably from another provider) then checks the final total,
+due date and invoice number against the document. It can only add doubt: an unsupported claim
+becomes a question for the user, a supported one changes nothing.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -28,7 +33,7 @@ from worker.domain import (
     parse_money,
 )
 from worker.llm.client import LLMUnavailable
-from worker.llm.prompts import extract_prompt
+from worker.llm.prompts import CriticReply, critic_prompt, extract_prompt
 from worker.schemas import Option, ToolResult
 from worker.tools.base import USER_ONLY, Tool, ToolContext
 
@@ -204,6 +209,18 @@ def finalize(ext: Extraction, text: str, default_currency: str):
     return fields, evidence, hard, soft, notes
 
 
+def critic_claims(fields: dict[str, Any]) -> list[tuple[str, str]]:
+    """(label, claim) pairs for the critic, stated from the finalized fields."""
+    claims = [("total", f"The total amount payable is {Decimal(fields['amount']):,.2f} {fields['currency']}.")]
+    if fields["due_date"]:
+        due = date.fromisoformat(fields["due_date"])
+        claims.append(("due date", f"The payment due date is {due:%B} {due.day}, {due.year} ({due.isoformat()})."))
+    else:
+        claims.append(("due date", "The invoice states no due date."))
+    claims.append(("invoice number", f"The invoice number is {fields['invoice_number']}."))
+    return claims
+
+
 class ExtractFields(Tool):
     name = "extract_fields"
     description = ("Extract vendor, invoice number, amount, currency, invoice date and due date from "
@@ -224,6 +241,9 @@ class ExtractFields(Tool):
         notes += more_notes
         if hard:
             return ToolResult.fail("extraction_failed", "; ".join(hard))
+        doubts, critic_notes, critic = self._critique(fields, args.text, extractor, ctx)
+        soft += doubts
+        notes += critic_notes
         if soft and not args.accept_issues:
             summary = f"{fields['vendor']} {fields['invoice_number']}, {fields['amount']} {fields['currency']}"
             return ToolResult.ask(
@@ -233,7 +253,7 @@ class ExtractFields(Tool):
         return ToolResult.ok(
             data={"fields": fields, "extractor": extractor, "issues": soft},
             facts={"invoice": fields, "evidence": evidence, "extractor": extractor,
-                   "accepted_issues": soft, "extraction_notes": notes},
+                   "accepted_issues": soft, "extraction_notes": notes, "critic": critic},
         )
 
     def _extract(self, text: str, ctx: ToolContext) -> tuple[Extraction, str, list[str], list[str]]:
@@ -247,3 +267,29 @@ class ExtractFields(Tool):
             return rules, "rules", [f"model unavailable for extraction ({exc}); used the rule-based extractor"], []
         merged, notes, soft = merge_extractions(model, rules, text)
         return merged, f"llm:{provider}", notes, soft
+
+    def _critique(self, fields: dict[str, Any], text: str, extractor: str,
+                  ctx: ToolContext) -> tuple[list[str], list[str], dict | None]:
+        """(soft issues, notes, record for the report). Unsupported claims become soft issues."""
+        if not ctx.cfg.llm.critic_enabled:
+            return [], [], None
+        if ctx.llm is None or not ctx.llm.available("critic"):
+            return [], ["critic enabled but no critic model available; values not double-checked"], None
+        claims = critic_claims(fields)
+        avoid = extractor.removeprefix("llm:") if extractor.startswith("llm:") else None
+        try:
+            reply, provider = ctx.llm.complete_json("critic", *critic_prompt(text, [c for _, c in claims]),
+                                                    CriticReply, avoid=avoid)
+        except LLMUnavailable as exc:
+            return [], [f"critic unavailable ({exc}); values not double-checked"], None
+        verdicts = {v.id: v for v in reply.claims}
+        soft, notes, record = [], [], []
+        for i, (label, claim) in enumerate(claims, 1):
+            v = verdicts.get(i)
+            reason = " ".join(v.reason.split())[:200] if v else ""
+            record.append({"claim": claim, "supported": v.supported if v else None, "reason": reason})
+            if v is None:
+                notes.append(f"critic gave no verdict on the {label}")
+            elif not v.supported:
+                soft.append(f"critic doubts the {label}" + (f": {reason}" if reason else ""))
+        return soft, notes, {"provider": provider, "verdicts": record}

@@ -1,0 +1,38 @@
+# Ollama for the optional critic role. Run it on a machine with memory to spare, not on the
+# machine running the worker. Every limit is explicit, so a model can never take the host down:
+# past mem_limit the container is killed, it never pushes the host into swap.
+name: worker-ollama
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"   # loopback only (Ollama has no auth); reach it through an SSH tunnel
+    environment:
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: "5m"
+      OLLAMA_CONTEXT_LENGTH: "8192"   # room for a full document (max_text_chars = 20k chars) plus the prompt
+    volumes:
+      - models:/root/.ollama
+    mem_limit: 6g
+    memswap_limit: 6g               # equal to mem_limit: no swap
+    cpus: 4
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 5s
+    # NVIDIA GPU (needs nvidia-container-toolkit on the host): uncomment.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+volumes:
+  models:

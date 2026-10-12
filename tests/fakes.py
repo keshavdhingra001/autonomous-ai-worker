@@ -19,6 +19,7 @@ class FakeLLM:
         self.replies = defaultdict(list, {role: list(r) for role, r in replies.items()})
         self.provider = provider
         self.prompts: list[tuple[str, str, str]] = []  # (role, system, user)
+        self.avoided: list[tuple[str, str | None]] = []  # (role, provider the caller asked to avoid)
 
     def session(self, state, log_dir, trace):
         return FakeSession(self, state)
@@ -34,6 +35,7 @@ class FakeSession:
 
     def complete_json(self, role, system, user, schema, avoid=None):
         self.llm.prompts.append((role, system, user))
+        self.llm.avoided.append((role, avoid))
         if not self.llm.replies[role]:
             raise LLMUnavailable(f"no scripted reply for {role}")
         reply = self.llm.replies[role].pop(0)

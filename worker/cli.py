@@ -297,8 +297,9 @@ def cmd_doctor(args, cfg: Config) -> int:
     if not any("critic" not in p.roles for p in enabled):
         rows.append(("llm", "warn", "no model available: rule-based understanding, planning and extraction only"))
     if cfg.llm.critic_enabled:
-        has = any("critic" in p.roles for p in enabled)
-        rows.append(("critic", "ok" if has else "warn", "enabled" if has else "enabled, but no critic provider is up"))
+        critics = [p.name for p in enabled if "critic" in p.roles]
+        rows.append(("critic", "ok" if critics else "warn",
+                     f"enabled: {', '.join(critics)}" if critics else "enabled, but no critic provider is up"))
     else:
         rows.append(("critic", "off", "disabled (CRITIC_ENABLED=1 or --critic to enable)"))
 

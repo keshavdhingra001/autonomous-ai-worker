@@ -267,3 +267,86 @@ def test_unavailable_models_fall_back_everywhere(cfg, app_server):
     assert (state.spec.source, state.plan.source, state.facts["extractor"]) == ("rules", "template", "rules")
     notes = " ".join(state.notes + state.facts["extraction_notes"])
     assert "understanding" in notes and "model plan not used" in notes and "extraction" in notes
+
+
+# --- the critic -----------------------------------------------------------------------------
+
+def verdicts(*supported, reason="the document says otherwise"):
+    return {"claims": [{"id": i, "supported": ok, "reason": "" if ok else reason}
+                       for i, ok in enumerate(supported, 1)]}
+
+
+@pytest.fixture
+def critic_cfg(cfg):
+    cfg.llm.critic_enabled = True
+    return cfg
+
+
+def test_critic_uses_its_own_budget_and_prefers_another_provider(keyed, monkeypatch):
+    keyed.llm.max_critic_calls = 1
+    for p in keyed.llm.providers:
+        if p.name == "ollama":
+            p.base_url = "http://ollama.test/v1"
+    monkeypatch.setitem(HOSTS, "ollama.test", "ollama")
+    script = Script(ollama=[chat('{"answer": 1}')])
+    s, state = session(keyed, script)
+    assert s.complete_json("critic", "sys", "u", Answer, avoid="groq")[1] == "ollama"
+    assert (state.usage["critic_calls"], state.usage["llm_calls"]) == (1, 0)
+    assert not s.available("critic") and s.available("plan")
+
+
+def test_critic_agreeing_changes_nothing(critic_cfg, app_server):
+    llm = FakeLLM({"extract": [ACME_SNIPPETS], "critic": [verdicts(True, True, True)]})
+    state = Worker(critic_cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert ("critic", "fake") in llm.avoided  # the extractor's provider
+    claims = next(user for role, _, user in llm.prompts if role == "critic")
+    assert "4,250.00 USD" in claims and "October 28, 2026" in claims and "INV-1057" in claims
+    critic = state.facts["critic"]
+    assert critic["provider"] == "fake" and [v["supported"] for v in critic["verdicts"]] == [True, True, True]
+    assert state.facts["accepted_issues"] == [] and state.usage["critic_calls"] == 1
+    assert "## Critic check (fake)" in (critic_cfg.paths.runs_dir / state.task_id / "report.md").read_text()
+
+
+def test_critic_doubt_asks_the_user_before_writing(critic_cfg, app_server):
+    llm = FakeLLM({"critic": [verdicts(False, True, True, reason="total is 4,520.00"),
+                              verdicts(False, True, True, reason="total is 4,520.00")]})
+    w = Worker(critic_cfg, llm=llm)
+    state = w.start(HAPPY)
+    assert state.status == FinalStatus.NEEDS_INPUT
+    assert "critic doubts the total: total is 4,520.00" in state.pending.question
+    assert ("critic", None) in llm.avoided  # rule-based extraction: nothing to avoid
+    assert app_server.invoices() == []
+    state = w.answer(state.task_id, "1")
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert any("critic doubts the total" in i for i in state.facts["accepted_issues"])
+
+
+def test_critic_cannot_remove_other_issues(critic_cfg, app_server):
+    llm = FakeLLM({"extract": [{**ACME_SNIPPETS, "due_date": "2026-09-28"}], "critic": [verdicts(True, True, True)]})
+    state = Worker(critic_cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.NEEDS_INPUT
+    assert "extractors disagree on the due date" in state.pending.question
+
+
+def test_critic_unavailable_or_silent_is_a_note(critic_cfg, app_server):
+    state = Worker(critic_cfg, llm=FakeLLM({"critic": [LLMUnavailable("groq: rate limited")]})).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert any("critic unavailable" in n for n in state.facts["extraction_notes"])
+    assert state.facts["critic"] is None
+
+    state = Worker(critic_cfg, llm=FakeLLM({"critic": [{"claims": [{"id": 1, "supported": True}]}]})).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert "critic gave no verdict on the due date" in state.facts["extraction_notes"]
+    assert [v["supported"] for v in state.facts["critic"]["verdicts"]] == [True, None, None]
+
+    state = Worker(critic_cfg, llm=FakeLLM({})).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert any("no critic model available" in n for n in state.facts["extraction_notes"])
+
+
+def test_critic_disabled_makes_no_call(cfg, app_server):
+    llm = FakeLLM({"critic": [verdicts(False, False, False)]})
+    state = Worker(cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert all(role != "critic" for role, _, _ in llm.prompts) and state.facts["critic"] is None

@@ -24,6 +24,7 @@ def live_cfg(cfg):
         key = ENV.get(p.api_key_env or "")
         p.api_key = SecretStr(key) if key else None
         p.model = ENV.get(f"{p.name.upper()}_MODEL", p.model)
+        p.base_url = ENV.get(f"{p.name.upper()}_BASE_URL", p.base_url).rstrip("/")
     return cfg
 
 
@@ -37,3 +38,13 @@ def test_live_run(live_cfg, app_server, request_, number):
     assert state.spec.source == "llm", state.notes
     assert app_server.invoices()[0]["invoice_number"] == number
     assert state.usage["llm_calls"] <= live_cfg.budgets.max_llm_calls
+
+
+@pytest.mark.skipif(not (ENV.get("GROQ_API_KEY") or ENV.get("OLLAMA_BASE_URL")), reason="no critic provider in .env")
+def test_live_critic_supports_correct_values(live_cfg, app_server):
+    live_cfg.llm.critic_enabled = True
+    state = Worker(live_cfg, llm=LLMClient(live_cfg)).start(
+        "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm")
+    assert state.status == FinalStatus.SUCCESS, f"{state.reason}\nnotes: {state.notes}"
+    critic = state.facts["critic"]
+    assert critic and all(v["supported"] for v in critic["verdicts"]), critic
