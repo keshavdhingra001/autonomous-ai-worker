@@ -1,0 +1,67 @@
+# Non-secret settings. Secrets (API keys) live in .env.
+# Every limit here exists so a misbehaving model or service ends the task with a clear
+# FAILED status instead of looping, hanging, or eating memory.
+
+[app]
+base_url = "http://127.0.0.1:8765"   # override with COMPANY_APP_URL
+db_path = "var/company.db"
+
+[paths]
+documents_dir = "data/invoices"
+runs_dir = "runs"
+llm_cache_dir = ".cache/llm"
+
+[budgets]
+max_steps = 12              # tool executions per task (retries of one step count once)
+max_replans = 2
+max_retries = 3             # attempts per step for retryable errors
+retry_backoff_s = [0.5, 1.0, 2.0]
+tool_timeout_s = 10.0       # HTTP calls to the company app
+task_timeout_s = 180.0      # wall clock for one run of the loop
+max_llm_calls = 8           # network LLM calls per task (cache hits are free)
+llm_timeout_s = 45.0
+
+[limits]                    # memory guards
+max_document_bytes = 5_000_000
+max_pdf_pages = 30
+max_text_chars = 20_000     # text kept per document and sent to a model
+max_files_scanned = 500
+
+[safety]
+approval_amount_threshold = "10000.00"
+default_currency = "USD"
+
+[llm]
+critic_enabled = false      # override with CRITIC_ENABLED=1
+max_critic_calls = 2
+
+# Providers are tried in order for each role. A provider is active only when its key
+# (or, for keyless ones, its base URL) is set. Model and base URL can be overridden
+# with <NAME>_MODEL / <NAME>_BASE_URL environment variables.
+[[llm.providers]]
+name = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-flash-latest"
+api_key_env = "GEMINI_API_KEY"
+roles = ["understand", "plan", "extract"]
+
+[[llm.providers]]
+name = "groq"
+base_url = "https://api.groq.com/openai/v1"
+model = "openai/gpt-oss-120b"
+api_key_env = "GROQ_API_KEY"
+roles = ["understand", "plan", "extract", "critic"]
+
+[[llm.providers]]
+name = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+model = "openai/gpt-oss-20b:free"
+api_key_env = "OPENROUTER_API_KEY"
+roles = ["understand", "plan", "extract"]
+
+[[llm.providers]]
+name = "ollama"
+base_url = ""               # set OLLAMA_BASE_URL to enable (runs on another machine)
+model = "qwen2.5:3b"
+roles = ["critic"]
+timeout_s = 90.0
