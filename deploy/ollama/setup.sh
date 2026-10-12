@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Start Ollama with the limits in docker-compose.yml, pull the critic model, and smoke-test it.
-# Run on the machine that hosts the critic:
+# Start Ollama with the limits in docker-compose.yml, pull a model, and smoke-test it.
+# Run on the machine that hosts the model (Linux or macOS; on Windows see README.md):
 #
 #   ./setup.sh
 #   OLLAMA_MODEL=qwen2.5:7b ./setup.sh
@@ -33,5 +33,5 @@ if ! grep -q '"choices"' <<<"$reply"; then
   exit 1
 fi
 echo "ok: $MODEL answers on $URL/v1"
-echo "next, on the worker machine: ssh -N -L 11434:localhost:11434 <user>@<this host>"
-echo "and set OLLAMA_BASE_URL=http://localhost:11434/v1 and CRITIC_ENABLED=1 in its .env"
+echo "next, in the worker's .env: OLLAMA_BASE_URL=http://localhost:11434/v1"
+echo "(from another machine, first: ssh -N -L 11434:localhost:11434 <user>@<this host>)"

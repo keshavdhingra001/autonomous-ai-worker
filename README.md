@@ -14,34 +14,165 @@ request, write the plan and locate invoice fields, but every value it returns is
 its source, every plan is validated before it runs, and every model role has a rule-based fallback.
 With no API keys at all the worker still runs end to end.
 
-## Quick start
+## Setup
 
-Needs Python 3.11+ (developed on 3.14).
+Runs on Windows, macOS and Linux with Python 3.11 or newer. Nothing else is required: with no
+API keys and no local model the worker runs on its rule-based fallbacks. Keys and local models
+make it better at loosely worded requests and unusual invoice layouts.
+
+### 1. Install
+
+You need Python 3.11+ (on Windows, the installer from https://www.python.org/downloads/, which
+includes the `py` launcher) and Git (https://git-scm.com). If `git clone` asks you to sign in,
+`gh auth login` from the GitHub CLI is the easiest way.
+
+Windows (PowerShell):
+
+```powershell
+git clone https://github.com/keshavdhingra001/autonomous-ai-worker.git
+cd autonomous-ai-worker
+py -m venv .venv                  # or: python -m venv .venv
+.venv\Scripts\Activate.ps1        # cmd.exe: .venv\Scripts\activate.bat
+python -m pip install -e ".[dev]"
+Copy-Item .env.example .env
+```
+
+If PowerShell refuses to run `Activate.ps1`, allow local scripts once with
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+macOS and Linux:
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -e ".[dev]"
-cp .env.example .env              # optional: add free-tier keys (Gemini, Groq, OpenRouter)
+git clone https://github.com/keshavdhingra001/autonomous-ai-worker.git
+cd autonomous-ai-worker
+python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install -e ".[dev]"
+cp .env.example .env
+```
 
-python -m company_app             # the simulated company app: http://127.0.0.1:8765/
-worker doctor                     # in another shell: checks the app, documents, model providers
+Every later command assumes the virtual environment is active (the prompt shows `(.venv)`).
+
+### 2. Add model providers (optional)
+
+Open `.env` in any editor (`notepad .env` on Windows) and fill in what you have. Each one is
+optional, and the worker uses whatever is set up on that machine.
+
+| Provider | Get it | `.env` line |
+|---|---|---|
+| Google Gemini (free tier) | https://aistudio.google.com/apikey | `GEMINI_API_KEY=...` |
+| Groq (free tier) | https://console.groq.com/keys | `GROQ_API_KEY=...` |
+| OpenRouter (`:free` models) | https://openrouter.ai/keys | `OPENROUTER_API_KEY=...` |
+| Ollama on this or another machine | [Local models](#local-models) | `OLLAMA_BASE_URL=http://localhost:11434/v1` |
+| LM Studio on this machine | [Local models](#local-models) | `LMSTUDIO_BASE_URL=http://localhost:1234/v1` |
+
+When both cloud and local providers are set up, `LLM_PREFER` decides which group is asked first:
+`cloud` (the default) uses the local model when a free tier runs out for the day; `local` uses the
+cloud as a backup when the local model is off or fails. A provider that answers "rate limited" is
+skipped for as long as it asks (a minute if it does not say), one that cannot be reached for 30 s.
+
+### 3. Run
+
+```bash
+python -m company_app       # window 1: the simulated company app, http://127.0.0.1:8765/
+worker doctor               # window 2: checks the app, documents, providers and their order
 worker run "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm"
 ```
 
-`scripts/demo.sh` starts its own app instance (port 8799, `var/demo.db`), resets it, and walks
-through five scenarios: the happy path, an ambiguous vendor, a write that fails after it was saved,
-an approval, and the second task type. `scripts/demo.sh --no-llm` runs it on rules only.
+`worker doctor` prints a line per provider: ✓ ready, ✗ configured but not working (with the
+reason), – not set up. In PowerShell, put a request containing `$` in single quotes; in double
+quotes PowerShell reads `$4250` as a variable.
 
-Tests (the company app runs as a real HTTP server inside the test session):
+`python scripts/demo.py` starts its own app instance (port 8799, `var/demo.db`), resets it, and
+walks through five scenarios: the happy path, an ambiguous vendor, a write that fails after it was
+saved, an approval, and the second task type. `python scripts/demo.py --no-llm` runs it on rules only.
+
+### 4. Tests
 
 ```bash
-scripts/capped.sh .venv/bin/pytest          # live model tests are excluded
-scripts/capped.sh .venv/bin/pytest -m live  # real providers, needs keys in .env
-.venv/bin/ruff check .
+pytest                      # live model tests are excluded; no keys or models needed
+pytest -m live              # real providers: needs keys or a local server in .env
+ruff check .
 ```
 
-`scripts/capped.sh` runs a command in a memory-capped systemd scope (default 1.5 GB, no swap), so a
-runaway process is killed instead of freezing the machine.
+The company app runs as a real HTTP server inside the test session. GitHub Actions runs the tests
+and the demo on Linux, Windows and macOS for every push. On Linux, `scripts/capped.sh pytest` runs a
+command in a memory-capped systemd scope (default 1.5 GB, no swap), so a runaway process is killed
+instead of freezing the machine.
+
+## Local models
+
+Ollama and LM Studio both serve models through the same OpenAI-compatible API the cloud providers
+use, so either one (or both) can do every model job: reading the request, planning, extracting
+fields and the critic check. A weak model cannot cause a wrong write: its replies go through the
+same validation and grounding checks, and a reply that fails them is replaced by the next provider
+or the rule-based fallback. It can only make a task slower, and time spent waiting on models does
+not count against the task's time limit.
+
+Two settings matter for any local server:
+
+- **Context length 8192 or more.** A full invoice (up to 20,000 characters) plus the prompt does
+  not fit in the common default of 4096, and a cut-off invoice cannot be read.
+- **Memory.** A 3B model needs about 3 GB of free RAM at that context length. On a machine with
+  8 GB or less, run the model on another machine and connect through an SSH tunnel (below).
+
+| Model (Ollama / LM Studio name) | Download | Notes |
+|---|---|---|
+| `qwen2.5:3b` / `qwen2.5-3b-instruct` | about 2 GB | the default; fine on a CPU |
+| `qwen2.5:7b` / `qwen2.5-7b-instruct` | about 5 GB | noticeably better; wants a GPU or 16 GB of RAM |
+| `llama3.2:3b` / `llama-3.2-3b-instruct` | about 2 GB | an alternative small model |
+
+Pick one with `OLLAMA_MODEL=` or `LMSTUDIO_MODEL=` in `.env`; `worker doctor` warns if that name
+is not on the server and lists what is. Models that think out loud (`<think>…</think>`) work too:
+the thinking is stripped before the reply is read, but they are slower.
+
+### Ollama (Windows, macOS, Linux)
+
+1. Install it from https://ollama.com/download. On Windows and macOS it runs in the background
+   (tray or menu bar icon).
+2. Set the context length, then restart Ollama (quit it from the tray or menu bar and start it again):
+   - Windows (PowerShell): `setx OLLAMA_CONTEXT_LENGTH 8192`
+   - macOS: `launchctl setenv OLLAMA_CONTEXT_LENGTH 8192`
+   - Linux: `sudo systemctl edit ollama`, add `[Service]` and `Environment="OLLAMA_CONTEXT_LENGTH=8192"`,
+     then `sudo systemctl restart ollama`
+   - Newer versions also have a context length setting in the app's Settings.
+3. `ollama pull qwen2.5:3b` (and any other model you want to try).
+4. In `.env`: `OLLAMA_BASE_URL=http://localhost:11434/v1`, then `worker doctor`.
+
+With Docker (any OS, including Docker Desktop on Windows), `deploy/ollama/` starts Ollama with hard
+memory and CPU limits and the right context length:
+
+```bash
+cd deploy/ollama
+docker compose up -d --wait
+docker compose exec ollama ollama pull qwen2.5:3b
+```
+
+See `deploy/ollama/README.md` for the limits, a GPU option and running it without Docker.
+
+### LM Studio (Windows, macOS, Linux)
+
+1. Install it from https://lmstudio.ai and open it once (this also installs the `lms` command).
+2. Download a model: the Discover tab, search "Qwen2.5 3B Instruct", or `lms get qwen2.5-3b-instruct`.
+3. Load it with a context length of 8192: `lms load qwen2.5-3b-instruct --context-length 8192`, or set
+   "Context Length" in the load dialog. If you skip this, LM Studio may load the model on the first
+   request with a shorter default.
+4. Start the server: Developer tab → Start Server, or `lms server start`. It listens on
+   http://localhost:1234.
+5. In `.env`: `LMSTUDIO_BASE_URL=http://localhost:1234/v1` and `LMSTUDIO_MODEL=` the name `lms ls`
+   shows, then `worker doctor`. If you switch on authentication in LM Studio, also set `LMSTUDIO_API_KEY`.
+
+### A model on another machine
+
+Keep the model server bound to localhost on that machine (neither Ollama nor LM Studio requires a
+key by default) and reach it through an SSH tunnel from the worker machine:
+
+```bash
+ssh -N -L 11434:localhost:11434 user@model-host     # Ollama; use 1234:localhost:1234 for LM Studio
+```
+
+`OLLAMA_BASE_URL=http://localhost:11434/v1` then works as if the model ran locally. Windows 10 and
+11 include `ssh` in PowerShell.
 
 ## What a run looks like
 
@@ -80,7 +211,7 @@ flowchart LR
     E -. ambiguity, issues, approval .-> Q
     Q -. worker answer .-> E
     E <--> T[("documents folder<br/>company app (HTTP)")]
-    M{{"model chain<br/>Gemini → Groq → OpenRouter<br/>critic: Groq / Ollama"}} -. advises .-> U & P & E
+    M{{"model chain<br/>cloud: Gemini → Groq → OpenRouter<br/>local: Ollama / LM Studio"}} -. advises .-> U & P & E
 ```
 
 | Part | Where | What it does |
@@ -93,7 +224,7 @@ flowchart LR
 | Tools | `worker/tools/` | `find_documents`, `read_document`, `extract_fields`, `app_search`, `app_get`, `app_create`, `app_update`, each with a typed argument model |
 | Verifier | `worker/agent/verifier.py` | trusts no tool output: its own HTTP client, re-reads the source document, compares stored records with what was meant |
 | Policy | `worker/safety/policy.py` | which writes need human approval |
-| Model layer | `worker/llm/` | one client for every OpenAI-compatible API: fallback chain, retries, budgets, disk cache, call log, JSON schema validation |
+| Model layer | `worker/llm/` | one client for every OpenAI-compatible API, cloud or local: fallback chain, retries, resting rate-limited providers, budgets, disk cache, call log, JSON schema validation |
 | Company app | `company_app/` | FastAPI + SQLite accounts-payable service with an HTML view and fault injection; imports nothing from `worker` |
 
 ## Design decisions
@@ -105,7 +236,7 @@ flowchart LR
 - **Two extractors, merged per field.** The rule-based extractor always runs; with a model
   available both run, and a disagreement on any field becomes a question rather than a guess. An
   optional critic (a second model, preferably from another provider) checks the total, due date and
-  invoice number; it can only add doubt, never remove it. See `deploy/ollama/README.md`.
+  invoice number; it can only add doubt, never remove it. Enable it with `CRITIC_ENABLED=1`.
 - **Validated plans, template fallback.** A model plan gets one repair turn with the validation
   errors, then the intent's template plan is used. A plan whose arguments turn out wrong at run time
   (bad reference, invalid input) is replanned at most `max_replans` times; template plans never are.
@@ -184,19 +315,21 @@ from their descriptions.
 
 | | Used for |
 |---|---|
-| Google Gemini (`gemini-flash-latest`, AI Studio free tier) | first choice for understanding, planning, extraction |
-| Groq (`openai/gpt-oss-120b`, free tier) | fallback for the same roles; default critic |
-| OpenRouter (`openai/gpt-oss-20b:free`) | last fallback |
-| Ollama (`qwen2.5:3b`, optional, on another machine) | local critic (`deploy/ollama/`) |
+| Google Gemini (`gemini-flash-latest`, AI Studio free tier) | first cloud choice for understanding, planning, extraction |
+| Groq (`openai/gpt-oss-120b`, free tier) | next cloud choice for the same roles, and the cloud critic |
+| OpenRouter (`openai/gpt-oss-20b:free`) | last cloud choice |
+| Ollama (`qwen2.5:3b`) and LM Studio (`qwen2.5-3b-instruct`), optional | every role, on this machine or another one ([Local models](#local-models)) |
 | FastAPI, uvicorn, SQLite | the simulated company app |
 | httpx, pydantic v2, pypdf, python-dotenv, rich | HTTP, schemas and validation, PDF text, config, CLI |
 | pytest, ruff, fpdf2 | tests, lint, generating the sample PDFs (`scripts/make_invoices.py`) |
 
-All providers are reached through their OpenAI-compatible chat endpoints with `temperature 0`.
-Per provider: a timeout or connection error moves on to the next one; a 429 waits once if
-`Retry-After` is at most 10 s; a 5xx is retried once; 401/403/404 skips that provider for the rest
-of the process; an invalid reply gets one repair turn. Replies are cached on disk, so
-`worker replay <task>` reruns a task offline with the same model answers.
+All providers are reached through their OpenAI-compatible chat endpoints with `temperature 0`,
+the preferred group (`LLM_PREFER`) first. Per provider: a timeout moves on to the next one; a
+connection error does too, and skips that provider for 30 s; a 429 waits once if `Retry-After` is at
+most 10 s, otherwise moves on and skips that provider for as long as it asks (60 s if it does not
+say, at most 15 min); a 5xx is retried once; 401/403/404 skips that provider for the rest of the
+process; an invalid reply gets one repair turn. Replies are cached on disk, so `worker replay <task>`
+reruns a task offline with the same model answers.
 
 ## CLI
 
@@ -208,7 +341,7 @@ worker status [TASK]              worker trace TASK       worker doctor
 
 `TASK` is a task id, `last`, or a unique prefix. Exit codes: 0 SUCCESS, 1 FAILED, 2 PARTIAL,
 3 NEEDS_INPUT. Settings live in `config.toml`; keys and overrides (`<PROVIDER>_MODEL`,
-`<PROVIDER>_BASE_URL`, `COMPANY_APP_URL`, `CRITIC_ENABLED`) in `.env` (see `.env.example`).
+`<PROVIDER>_BASE_URL`, `LLM_PREFER`, `COMPANY_APP_URL`, `CRITIC_ENABLED`) in `.env` (see `.env.example`).
 
 ## Limitations
 
@@ -216,8 +349,9 @@ worker status [TASK]              worker trace TASK       worker doctor
 - Single user, single process per task; no locking if two processes resume the same task.
 - The rule-based extractor is tuned to common invoice layouts (labelled fields, a "Total" line).
   Unusual layouts depend on a model, and then still need the model's values to be in the document.
-- Free-tier rate limits: a busy provider is skipped for that call, and the per-task model budget
-  (8 calls) can run out, after which the rule-based paths take over.
+- Free-tier rate limits: a rate-limited provider is skipped for a while and the next one (or a
+  local model) is used; the per-task model budget (8 calls) can still run out, after which the
+  rule-based paths take over.
 - Currencies are recognised from the active ISO 4217 codes, common symbols (€, £, ₹, ¥, HK$, R$, …)
   and a few names ("euros", "US dollars"). Anything else is refused, not guessed.
 - Amounts must fit in cents and use `1,234.56` notation: 3-decimal currencies (KWD, BHD, …) and the
@@ -258,7 +392,8 @@ worker/llm/         model client and prompts
 worker/safety/      approval policy
 worker/cli.py       command-line interface
 data/invoices/      sample invoices (PDF and text), data/ground_truth.json
-deploy/ollama/      optional local critic: compose file, setup script, README
-scripts/            capped.sh (memory cap), demo.sh, make_invoices.py
+deploy/ollama/      Ollama in Docker with memory limits: compose file, setup script, README
+scripts/            demo.py, capped.sh (memory cap on Linux), make_invoices.py
+.github/workflows/  tests and demo on Linux, Windows and macOS
 tests/              unit, scenario and live tests
 ```

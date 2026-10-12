@@ -1,6 +1,6 @@
-# Ollama for the optional critic role. Run it on a machine with memory to spare, not on the
-# machine running the worker. Every limit is explicit, so a model can never take the host down:
-# past mem_limit the container is killed, it never pushes the host into swap.
+# Ollama as a local model provider. Run it on a machine with memory to spare. Every limit is
+# explicit, so a model can never take the host down: past mem_limit the container is killed,
+# it never pushes the host into swap.
 name: worker-ollama
 
 services:
