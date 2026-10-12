@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from worker.domain import detect_currency, grounded, invoice_diff, norm_vendor, parse_date, parse_money
+from worker.domain import grounded, invoice_diff, norm_vendor, parse_date, parse_money, read_currency
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -33,10 +33,28 @@ def test_parse_money():
         parse_money("n/a")
 
 
-def test_detect_currency_uses_word_boundaries():
-    assert detect_currency("USD 4,250.00") == "USD"
-    assert detect_currency("$12.00") == "USD"
-    assert detect_currency("total for users 12.00") is None
+def test_parse_money_exact_refuses_rounding_and_other_formats():
+    assert parse_money("USD 4,250.00", exact=True) == Decimal("4250.00")
+    assert parse_money("425,000", exact=True) == Decimal("425000.00")
+    for raw in ("1,234.567", "1.234,56", "1.000,00"):
+        with pytest.raises(ValueError):
+            parse_money(raw, exact=True)
+
+
+def test_read_currency():
+    assert read_currency(["USD 4,250.00"], "USD") == ("USD", ["USD"])
+    assert read_currency(["All amounts in EUR"], "USD") == ("EUR", ["EUR"])  # "All" is not the code ALL
+    assert read_currency(["US$ 5.00"], "EUR") == ("USD", ["USD"])
+    assert read_currency(["Swiss francs"], "USD") == ("CHF", ["CHF"])
+    assert read_currency(["円"], "USD") == ("JPY", ["JPY"])
+    code, candidates = read_currency(["$12.00"], "USD")
+    assert code == "USD" and "CAD" in candidates
+    assert read_currency(["$12.00"], "EUR")[0] is None  # "$" is not the default: someone must choose
+    assert read_currency(["¥"], "USD") == (None, ["CNY", "JPY"])
+    assert read_currency(["¥", "JPY 4.00"], "USD") == ("JPY", ["JPY"])
+    assert read_currency(["USD", "€ 5.00"], "USD") == (None, ["EUR", "USD"])  # contradiction
+    assert read_currency(["total for users 12.00", None], "USD") == (None, [])
+    assert read_currency(["Eurotech Supplies"], "USD") == (None, [])
 
 
 def test_vendor_and_grounding_normalisation():

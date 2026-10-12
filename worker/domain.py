@@ -13,14 +13,37 @@ from typing import Any
 
 CENT = Decimal("0.01")
 
-_CURRENCY_MARKERS = [
-    ("USD", re.compile(r"\busd\b|\$")),
-    ("EUR", re.compile(r"\beur\b|€")),
-    ("GBP", re.compile(r"\bgbp\b|£")),
-    ("INR", re.compile(r"\binr\b|₹|\brs\.?\s*\d")),
-]
+# Active ISO 4217 codes, without fund codes, precious metals and testing codes.
+ISO_CURRENCIES = frozenset("""
+AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD
+CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD
+GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT
+LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR
+NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP
+STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VED VES VND VUV WST XAF XCD
+XCG XOF XPF YER ZAR ZMW ZWG
+""".split())  # noqa: SIM905 (a block of codes reads better than a list literal)
 
-
+_DOLLAR = ("USD", "CAD", "AUD", "NZD", "SGD", "HKD", "TWD", "MXN", "ARS", "CLP", "COP")
+_RUPEE = ("INR", "PKR", "LKR", "NPR", "MUR")
+# (pattern, currencies it can mean), most specific first: each match is blanked before the next pattern
+# runs, so "US$" is never also read as "$" and "US dollars" never as "dollars".
+_CURRENCY_MARKERS = [(re.compile(p, re.I), codes) for p, codes in [
+    (r"\bus\s+dollars?\b", ("USD",)), (r"\bcanadian\s+dollars?\b", ("CAD",)),
+    (r"\baustralian\s+dollars?\b", ("AUD",)), (r"\bindian\s+rupees?\b", ("INR",)),
+    (r"\bswiss\s+francs?\b", ("CHF",)), (r"\b(?:british\s+pounds?|pounds?\s+sterling|sterling)\b", ("GBP",)),
+    (r"\beuros?\b", ("EUR",)), (r"\byen\b", ("JPY",)), (r"\b(?:yuan|renminbi)\b", ("CNY",)),
+    (r"\bdollars?\b", _DOLLAR), (r"\brupees?\b", _RUPEE),
+    (r"(?<![a-z])us\$", ("USD",)), (r"(?<![a-z])(?:au|a)\$", ("AUD",)), (r"(?<![a-z])(?:ca|c)\$", ("CAD",)),
+    (r"(?<![a-z])nz\$", ("NZD",)), (r"(?<![a-z])(?:sg|s)\$", ("SGD",)), (r"(?<![a-z])hk\$", ("HKD",)),
+    (r"(?<![a-z])nt\$", ("TWD",)), (r"(?<![a-z])r\$", ("BRL",)), (r"(?<![a-z])mx\$", ("MXN",)),
+    *[(re.escape(sym), (code,)) for sym, code in {
+        "€": "EUR", "£": "GBP", "₹": "INR", "₩": "KRW", "₽": "RUB", "₺": "TRY", "₫": "VND", "₱": "PHP",
+        "₪": "ILS", "฿": "THB", "₦": "NGN", "₴": "UAH", "₸": "KZT", "₼": "AZN", "₾": "GEL", "₵": "GHS",
+        "₡": "CRC", "₲": "PYG", "₭": "LAK", "₮": "MNT", "円": "JPY", "zł": "PLN", "Kč": "CZK"}.items()],
+    (r"\$", _DOLLAR), (r"¥|￥", ("JPY", "CNY")), (r"\bkr\b", ("SEK", "NOK", "DKK", "ISK")), (r"\brs\b", _RUPEE),
+]]
+_ISO_TOKEN = re.compile(r"(?<![A-Za-z])[A-Z]{3}(?![A-Za-z])")  # codes count only in capitals: "all" is not ALL
 def norm_vendor(name: str) -> str:
     """Comparison key for vendor names: case, punctuation and spacing are ignored."""
     return " ".join(re.sub(r"[^0-9a-z]+", " ", name.lower()).split())
@@ -40,7 +63,9 @@ def grounded(needle: str | None, text: str) -> bool:
     return bool(needle) and norm_text(needle) in norm_text(text)
 
 
-def parse_money(raw: str | Decimal | int | float) -> Decimal:
+def parse_money(raw: str | Decimal | int | float, exact: bool = False) -> Decimal:
+    """Amount in cents. With `exact`, refuse amounts that rounding to cents would change and number
+    formats such as 1.234,56 (instead of reading them as 1.23)."""
     if isinstance(raw, Decimal):
         return raw.quantize(CENT)
     if isinstance(raw, int | float):
@@ -49,20 +74,45 @@ def parse_money(raw: str | Decimal | int | float) -> Decimal:
     if not m:
         raise ValueError(f"no amount in {raw!r}")
     try:
-        return Decimal(m.group(0).replace(",", "")).quantize(CENT)
+        value = Decimal(m.group(0).replace(",", ""))
     except InvalidOperation as exc:
         raise ValueError(f"bad amount {raw!r}") from exc
+    if exact and (re.match(r"[.,]\d", raw[m.end():]) or value != value.quantize(CENT)):
+        raise ValueError(f"{raw!r} is not a plain amount with at most 2 decimal places "
+                         "(other number formats are not converted)")
+    return value.quantize(CENT)
 
 
-def detect_currency(*texts: str | None) -> str | None:
-    for text in texts:
-        if not text:
-            continue
-        low = text.lower()
-        for code, pattern in _CURRENCY_MARKERS:
-            if pattern.search(low):
-                return code
-    return None
+def currency_markers(text: str) -> list[tuple[str, ...]]:
+    """Each currency code, symbol or name in `text`, as the currencies it can mean."""
+    found = []
+    for pattern, codes in _CURRENCY_MARKERS:
+        found += [codes] * len(pattern.findall(text))
+        text = pattern.sub(" ", text)
+    return found + [(code,) for code in _ISO_TOKEN.findall(text) if code in ISO_CURRENCIES]
+
+
+def currency_codes(text: str) -> set[str]:
+    return {code for codes in currency_markers(text) for code in codes}
+
+
+def read_currency(texts: list[str | None], default: str) -> tuple[str | None, list[str]]:
+    """The currency `texts` state: (code, candidates).
+
+    `candidates` are the currencies the texts could mean (empty when they name none). `code` is set
+    when exactly one fits, or when a shared symbol such as "$" fits the default currency; otherwise
+    it is None and a person has to choose.
+    """
+    markers = [codes for text in texts if text for codes in currency_markers(text)]
+    if not markers:
+        return None, []
+    common = set(markers[0]).intersection(*markers[1:])
+    if len(common) == 1:
+        return next(iter(common)), sorted(common)
+    if common:
+        return (default if default in common else None), sorted(common)
+    definite = {codes[0] for codes in markers if len(codes) == 1}  # the texts contradict each other
+    return None, sorted(definite or {c for codes in markers for c in codes})
 
 
 _DATE_FORMATS = ("%Y-%m-%d", "%B %d %Y", "%b %d %Y", "%d %B %Y", "%d %b %Y", "%Y/%m/%d")

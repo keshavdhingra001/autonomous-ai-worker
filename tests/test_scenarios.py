@@ -240,3 +240,38 @@ def test_step_budget_stops_the_task(cfg, app_server):
     state, _ = drive(Worker(cfg), "Process the latest invoice from Umbrella Supplies", "1")
     assert state.status == FinalStatus.FAILED and "step budget" in state.reason
     assert app_server.invoices() == []
+
+
+# --- currencies -----------------------------------------------------------------------------
+
+def _tokyo_invoice(cfg, total_line):
+    (cfg.paths.documents_dir / "tokyo_TP-2001.txt").write_text(
+        "From: Tokyo Parts KK\nInvoice Number: TP-2001\nInvoice Date: 2026-10-01\nDue Date: 2026-10-31\n"
+        f"{total_line}\n", encoding="utf-8")
+
+
+def test_foreign_currency_is_kept_and_needs_approval(cfg, app_server):
+    _tokyo_invoice(cfg, "Total Due: JPY 425,000.00")
+    state, asked = drive(Worker(cfg), "Process the latest invoice from Tokyo Parts", "approve",
+                         expect_questions=["approval"])
+    assert "currency JPY is not USD" in asked[0].question
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert app_server.invoices()[0]["currency"] == "JPY"
+
+
+def test_shared_currency_symbol_is_asked_never_guessed(cfg, app_server):
+    _tokyo_invoice(cfg, "Total Due: ¥425,000.00")
+    state, asked = drive(Worker(cfg), "Process the latest invoice from Tokyo Parts", "JPY", "approve",
+                         expect_questions=["choice", "approval"])
+    assert "could be CNY, JPY" in asked[0].question
+    assert [o.label.split(":")[0] for o in asked[0].options] == ["Enter it in CNY", "Enter it in JPY", "Abort"]
+    assert "currency JPY is not USD" in asked[1].question
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert app_server.invoices()[0]["currency"] == "JPY"
+
+
+def test_unrecognised_currency_writes_nothing(cfg, app_server):
+    _tokyo_invoice(cfg, "Total Due: Ksh 425,000.00\nCurrency: Ksh")
+    state, _ = drive(Worker(cfg), "Process the latest invoice from Tokyo Parts", expect_questions=[])
+    assert state.status == FinalStatus.FAILED and "'Ksh' is not a currency" in state.reason
+    assert app_server.invoices() == []

@@ -139,6 +139,11 @@ Every row is an end-to-end test against the real company app (`tests/test_scenar
 | Latest document is unreadable (corrupt PDF) | never skips it silently: offers the latest readable one or abort | asks |
 | Invoice has no due date | asks before entering it without one | asks |
 | Subtotal + tax ≠ total | asks; abort writes nothing | asks |
+| Invoice in another currency (any ISO 4217 code, common symbols and names) | keeps it; non-USD needs approval | asks |
+| Currency symbol shared by several currencies (¥, kr, Rs; $ when the default is not a dollar) | asks which one | asks |
+| No currency next to the total or in a "Currency:" line | asks before entering it as USD | asks |
+| Currency the worker does not recognise | refuses to guess; nothing written | FAILED |
+| Amount with more than 2 decimals, or in a format like 1.234,56 | refuses instead of rounding or misreading | FAILED |
 | Model and rules read a field differently | asks | asks |
 | Model value not in the document | uses the rule-based value, with a note | continues |
 | Critic doubts a value | asks | asks |
@@ -213,8 +218,11 @@ worker status [TASK]              worker trace TASK       worker doctor
   Unusual layouts depend on a model, and then still need the model's values to be in the document.
 - Free-tier rate limits: a busy provider is skipped for that call, and the per-task model budget
   (8 calls) can run out, after which the rule-based paths take over.
-- Currencies are recognised from the codes and symbols of USD, EUR, GBP and INR. When none is found
-  the invoice is entered as USD and the report notes the assumption.
+- Currencies are recognised from the active ISO 4217 codes, common symbols (€, £, ₹, ¥, HK$, R$, …)
+  and a few names ("euros", "US dollars"). Anything else is refused, not guessed.
+- Amounts must fit in cents and use `1,234.56` notation: 3-decimal currencies (KWD, BHD, …) and the
+  `1.234,56` format are refused rather than rounded or misread. The rule-based extractor also needs
+  amounts written with two decimals.
 - Day/month-ambiguous dates such as 03/04/2026 are refused rather than guessed.
 - The company app is simulated. Real systems would need an adapter per API, and the verifier can
   only check what the API exposes.
@@ -229,6 +237,8 @@ worker status [TASK]              worker trace TASK       worker doctor
   (case ignored).
 - Amounts are stored in the invoice's own currency; there is no conversion. The approval threshold
   applies to the amount as written, and any non-USD invoice needs approval anyway.
+- A bare "$" means the default currency (USD), as it would for a US accounts-payable team; the
+  report notes it. With a non-dollar default currency, "$" is asked about like "¥".
 
 ## Future work
 

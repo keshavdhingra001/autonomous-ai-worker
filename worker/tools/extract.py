@@ -23,7 +23,8 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from worker.domain import (
-    detect_currency,
+    currency_codes,
+    currency_markers,
     display_vendor,
     grounded,
     money_str,
@@ -31,6 +32,7 @@ from worker.domain import (
     norm_vendor,
     parse_date,
     parse_money,
+    read_currency,
 )
 from worker.llm.client import LLMUnavailable
 from worker.llm.prompts import CriticReply, critic_prompt, extract_prompt
@@ -58,8 +60,8 @@ _INVOICE_DATE = re.compile(r"(?:invoice\s+date|bill\s+date|date\s+of\s+issue|iss
 _DUE_DATE = re.compile(r"(?:due\s+date|payment\s+due|due\s+by|due\s+on)\s*[:\-]?\s*" + _DATE, re.I)
 _NUMBER = re.compile(r"invoice\s*(?:number|no\.?|num\.?|#)\s*[:#]?\s*([A-Z0-9][A-Z0-9\-/]*\d[A-Z0-9\-/]*)", re.I)
 _VENDOR_LABEL = re.compile(r"^(?:from|vendor|supplier|seller|bill(?:ed)?\s+from)\s*:\s*(.+)$", re.I)
-_AMOUNT = re.compile(r"\d[\d,]*\.\d{2}")
-_CURRENCY_TOKEN = re.compile(r"\b(?:USD|EUR|GBP|INR)\b|[$€£₹]", re.I)
+_AMOUNT = re.compile(r"\d[\d,]*\.\d{2}(?!\d)")  # never the first part of 1,234.567 or 1.234,56
+_CURRENCY_LABEL = re.compile(r"^currency\s*[:\-]\s*(.+)$", re.I)
 _TOTAL_LABELS = [r"total\s+due", r"amount\s+due", r"balance\s+due", r"grand\s+total", r"total\s+amount", r"total"]
 _SUBTOTAL = re.compile(r"^sub\s*-?\s*total\b", re.I)
 _TAX = re.compile(r"^(?:sales\s+)?(?:tax|vat|gst)\b", re.I)
@@ -72,6 +74,17 @@ def _labelled_amount(lines: list[str], label: re.Pattern) -> tuple[str | None, s
             if amounts:
                 return amounts[-1], line
     return None, ""
+
+
+def _currency_next_to_amount(line: str) -> str | None:
+    """The token written right before or after the line's last amount, if it names a currency ("USD", "$")."""
+    m = list(_AMOUNT.finditer(line))[-1]
+    before = re.search(r"(\S+)\s*$", line[: m.start()])
+    after = re.match(r"\s*(\S+)", line[m.end():])
+    for token in (before, after):
+        if token and currency_markers(token.group(1)):
+            return token.group(1)
+    return None
 
 
 def rules_extract(text: str) -> Extraction:
@@ -97,9 +110,10 @@ def rules_extract(text: str) -> Extraction:
         total, line = _labelled_amount(lines, re.compile(rf"^{label}\b", re.I))
         if total:
             ext.total = total
-            if m := _CURRENCY_TOKEN.search(line):
-                ext.currency = m.group(0)
+            ext.currency = _currency_next_to_amount(line)
             break
+    if ext.currency is None:
+        ext.currency = next((m.group(1).strip() for ln in lines if (m := _CURRENCY_LABEL.match(ln))), None)
     return ext
 
 
@@ -114,8 +128,8 @@ def same_value(field: str, a: str, b: str) -> bool:
         pass
     if field == "vendor":
         return norm_vendor(a) == norm_vendor(b)
-    if field == "currency":
-        return detect_currency(a) == detect_currency(b)
+    if field == "currency" and (currency_codes(a) or currency_codes(b)):
+        return bool(currency_codes(a) & currency_codes(b))  # "$" and "USD" agree, "USD" and "EUR" do not
     return norm_text(a) == norm_text(b)
 
 
@@ -142,11 +156,12 @@ def merge_extractions(model: Extraction, rules: Extraction, text: str) -> tuple[
     return merged, notes, soft
 
 
-def finalize(ext: Extraction, text: str, default_currency: str):
-    """Ground, parse and validate an extraction.
+def finalize(ext: Extraction, text: str, default_currency: str, currency: str | None = None):
+    """Ground, parse and validate an extraction. `currency` is a person's choice when the invoice is unclear.
 
-    Returns (fields, evidence, hard_issues, soft_issues, notes). Hard issues make the extraction
-    unusable; soft issues need a human decision before anything is written.
+    Returns (fields, evidence, hard_issues, soft_issues, notes, currency_choices). Hard issues make
+    the extraction unusable; soft issues need a human decision before anything is written; currency
+    choices, when present, are the currencies a person must pick from (fields["currency"] is None).
     """
     evidence = {k: v for k, v in ext.model_dump().items() if v}
     hard, soft, notes = [], [], []
@@ -154,19 +169,19 @@ def finalize(ext: Extraction, text: str, default_currency: str):
         if not grounded(snippet, text):
             hard.append(f"{key} value {snippet!r} does not appear in the document")
     if hard:
-        return {}, evidence, hard, soft, notes
+        return {}, evidence, hard, soft, notes, []
 
     fields: dict[str, Any] = {}
     for key in ("vendor", "invoice_number", "total", "invoice_date"):
         if not evidence.get(key):
             hard.append(f"{key.replace('_', ' ')} not found")
     if hard:
-        return {}, evidence, hard, soft, notes
+        return {}, evidence, hard, soft, notes, []
 
     fields["vendor"] = display_vendor(ext.vendor)
     fields["invoice_number"] = ext.invoice_number.strip().upper()
     try:
-        amount = parse_money(ext.total)
+        amount = parse_money(ext.total, exact=True)
         if amount <= 0:
             hard.append(f"total {amount} is not positive")
         fields["amount"] = money_str(amount)
@@ -179,13 +194,27 @@ def finalize(ext: Extraction, text: str, default_currency: str):
         hard.append(f"invoice date unreadable: {exc}")
         inv_date = None
     if hard:
-        return {}, evidence, hard, soft, notes
+        return {}, evidence, hard, soft, notes, []
 
-    currency = detect_currency(ext.currency, ext.total)
-    if currency is None:
-        currency = default_currency
-        notes.append(f"no currency stated on the invoice; assumed {default_currency}")
-    fields["currency"] = currency
+    code, candidates = read_currency([ext.currency, ext.total], default_currency)
+    choices: list[str] = []
+    if currency:
+        code = currency
+    elif code is None and candidates:
+        shown = ", ".join(repr(t) for t in (ext.currency, ext.total) if t and currency_markers(t))
+        soft.append(f"the currency is unclear: the invoice shows {shown}, which could be {', '.join(candidates)}")
+        choices = candidates
+    elif code is None and ext.currency:
+        return {}, evidence, [f"currency {ext.currency!r} is not a currency code, symbol or name this worker "
+                              "recognises; nothing is entered in a guessed currency"], soft, notes, []
+    elif code is None:
+        code = default_currency
+        soft.append("no currency found next to the total or in a 'Currency:' line; it would be entered as "
+                    f"{default_currency}")
+    elif len(candidates) > 1:
+        notes.append(f"{ext.currency or ext.total!r} can mean several currencies; read as {code}, "
+                     "the default currency")
+    fields["currency"] = code
 
     fields["due_date"] = None
     if ext.due_date:
@@ -201,17 +230,18 @@ def finalize(ext: Extraction, text: str, default_currency: str):
 
     if ext.subtotal and ext.tax:
         try:
-            sub, tax = parse_money(ext.subtotal), parse_money(ext.tax)
+            sub, tax = parse_money(ext.subtotal, exact=True), parse_money(ext.tax, exact=True)
             if sub + tax != Decimal(fields["amount"]):
                 soft.append(f"subtotal {sub} + tax {tax} = {sub + tax}, but the stated total is {fields['amount']}")
         except ValueError:
             notes.append("subtotal/tax present but unreadable; arithmetic check skipped")
-    return fields, evidence, hard, soft, notes
+    return fields, evidence, hard, soft, notes, choices
 
 
 def critic_claims(fields: dict[str, Any]) -> list[tuple[str, str]]:
     """(label, claim) pairs for the critic, stated from the finalized fields."""
-    claims = [("total", f"The total amount payable is {Decimal(fields['amount']):,.2f} {fields['currency']}.")]
+    amount = f"{Decimal(fields['amount']):,.2f} {fields['currency'] or ''}".strip()
+    claims = [("total", f"The total amount payable is {amount}.")]
     if fields["due_date"]:
         due = date.fromisoformat(fields["due_date"])
         claims.append(("due date", f"The payment due date is {due:%B} {due.day}, {due.year} ({due.isoformat()})."))
@@ -233,10 +263,13 @@ class ExtractFields(Tool):
         text: str = Field(min_length=1, description="document text from read_document")
         accept_issues: bool = Field(False, description="proceed despite validation issues",
                                     json_schema_extra=USER_ONLY)
+        currency: str | None = Field(None, pattern=r"^[A-Z]{3}$", description="currency chosen by the user",
+                                     json_schema_extra=USER_ONLY)
 
     def run(self, args: Args, ctx: ToolContext) -> ToolResult:
         ext, extractor, notes, soft = self._extract(args.text, ctx)
-        fields, evidence, hard, more_soft, more_notes = finalize(ext, args.text, ctx.cfg.safety.default_currency)
+        fields, evidence, hard, more_soft, more_notes, choices = finalize(
+            ext, args.text, ctx.cfg.safety.default_currency, args.currency)
         soft += more_soft
         notes += more_notes
         if hard:
@@ -244,12 +277,15 @@ class ExtractFields(Tool):
         doubts, critic_notes, critic = self._critique(fields, args.text, extractor, ctx)
         soft += doubts
         notes += critic_notes
-        if soft and not args.accept_issues:
-            summary = f"{fields['vendor']} {fields['invoice_number']}, {fields['amount']} {fields['currency']}"
-            return ToolResult.ask(
-                "The invoice has issues that need a decision:\n- " + "\n- ".join(soft),
-                [Option(label=f"Proceed anyway and enter {summary}", args={"accept_issues": True})],
-            )
+        if choices or (soft and not args.accept_issues):
+            def summary(currency: str) -> str:
+                return f"{fields['vendor']} {fields['invoice_number']}, {fields['amount']} {currency}"
+
+            options = ([Option(label=f"Enter it in {c}: {summary(c)}", args={"currency": c, "accept_issues": True})
+                        for c in choices] if choices else
+                       [Option(label=f"Proceed anyway and enter {summary(fields['currency'])}",
+                               args={"accept_issues": True})])
+            return ToolResult.ask("The invoice has issues that need a decision:\n- " + "\n- ".join(soft), options)
         return ToolResult.ok(
             data={"fields": fields, "extractor": extractor, "issues": soft},
             facts={"invoice": fields, "evidence": evidence, "extractor": extractor,

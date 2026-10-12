@@ -8,7 +8,7 @@ import pytest
 from tests.conftest import ACME_1057
 from worker.config import ROOT
 from worker.tools.base import ToolContext, default_registry
-from worker.tools.extract import Extraction, finalize, rules_extract
+from worker.tools.extract import Extraction, finalize, rules_extract, same_value
 from worker.tools.files import load_text
 
 REG = default_registry()
@@ -89,9 +89,9 @@ def test_read_enforces_size_limit(ctx):
 @pytest.mark.parametrize("filename", sorted(TRUTH))
 def test_rules_extractor_matches_ground_truth(cfg, filename):
     text = load_text(cfg.paths.documents_dir / filename, cfg)
-    fields, _, hard, soft, _ = finalize(rules_extract(text), text, "USD")
+    fields, _, hard, soft, _, choices = finalize(rules_extract(text), text, "USD")
     expected = {k: v for k, v in TRUTH[filename].items() if k not in ("case", "issues")}
-    assert not hard
+    assert not hard and not choices
     assert fields == expected
     assert bool(soft) == bool(TRUTH[filename]["issues"])
 
@@ -99,8 +99,57 @@ def test_rules_extractor_matches_ground_truth(cfg, filename):
 def test_ungrounded_values_are_rejected():
     text = "ACME CORP\nInvoice Number: INV-1\nInvoice Date: 2026-01-02\nTotal Due: USD 10.00"
     ext = Extraction(vendor="ACME CORP", invoice_number="INV-1", invoice_date="2026-01-02", total="99.00")
-    _, _, hard, _, _ = finalize(ext, text, "USD")
+    _, _, hard, _, _, _ = finalize(ext, text, "USD")
     assert hard and "99.00" in hard[0]
+
+
+INVOICE = "From: Tokyo Parts KK\nInvoice Number: TP-1\nInvoice Date: 2026-10-01\nDue Date: 2026-10-31\n"
+
+
+@pytest.mark.parametrize("total_line, currency", [
+    ("Total Due: JPY 425,000.00", "JPY"),
+    ("Total Due: 425,000.00 CHF", "CHF"),
+    ("Total Due: 425,000.00\nCurrency: SEK", "SEK"),
+    ("Total Due: HK$ 425,000.00", "HKD"),
+    ("Balance Due: $425,000.00", "USD"),  # "$" alone: the default currency, with a note
+])
+def test_any_stated_currency_is_kept(total_line, currency):
+    text = INVOICE + total_line
+    fields, _, hard, soft, notes, choices = finalize(rules_extract(text), text, "USD")
+    assert (fields["currency"], hard, soft, choices) == (currency, [], [], [])
+    assert bool(notes) == (currency == "USD")
+
+
+def test_shared_symbol_without_the_default_needs_a_choice():
+    text = INVOICE + "Total Due: ¥425,000.00"
+    fields, _, hard, soft, _, choices = finalize(rules_extract(text), text, "USD")
+    assert fields["currency"] is None and not hard and choices == ["CNY", "JPY"]
+    assert "could be CNY, JPY" in soft[0]
+    assert finalize(rules_extract(text), text, "USD", currency="JPY")[0]["currency"] == "JPY"
+
+
+def test_no_currency_is_asked_and_an_unknown_one_is_refused():
+    text = INVOICE + "Total Due: 4,250.00"
+    fields, _, hard, soft, _, _ = finalize(rules_extract(text), text, "USD")
+    assert fields["currency"] == "USD" and not hard and "it would be entered as USD" in soft[0]
+
+    text = INVOICE + "Total Due: Ksh 5,000.00\nCurrency: Ksh"
+    _, _, hard, _, _, _ = finalize(rules_extract(text), text, "USD")
+    assert hard and "'Ksh' is not a currency" in hard[0]
+
+
+def test_currency_snippets_agree_when_they_can_mean_the_same():
+    assert same_value("currency", "$", "USD") and same_value("currency", "¥", "JPY")
+    assert not same_value("currency", "USD", "EUR")
+
+
+@pytest.mark.parametrize("total", ["KWD 1,234.567", "EUR 1.234,56", "EUR 1.000,00"])
+def test_amounts_that_do_not_fit_cents_are_refused_not_rounded(total):
+    text = INVOICE + f"Total Due: {total}"
+    assert rules_extract(text).total is None  # the rules never take part of a number
+    ext = Extraction(vendor="Tokyo Parts KK", invoice_number="TP-1", invoice_date="2026-10-01", total=total)
+    _, _, hard, _, _, _ = finalize(ext, text, "USD")  # a model's snippet is refused too
+    assert hard and "not a plain amount" in hard[0]
 
 
 def test_extract_asks_about_soft_issues_then_accepts(ctx):
