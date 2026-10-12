@@ -24,6 +24,7 @@ from rich.table import Table
 from worker.agent.executor import Worker
 from worker.agent.state import RunStore
 from worker.config import Config, load_config
+from worker.llm.client import LLMClient
 from worker.schemas import FinalStatus, TaskState
 from worker.tools.files import SUPPORTED
 
@@ -83,6 +84,18 @@ def event_line(rec: dict) -> str | None:
         return f"[dim]•[/] answer: {esc(rec.get('answer'))}"
     if ev == "verified":
         return f"[dim]•[/] verification: {esc(rec.get('verdict'))} ({rec.get('passed')}/{rec.get('total')} checks passed)"
+    if ev == "llm_call":
+        who = f"{esc(rec.get('role'))} via {esc(rec.get('provider'))}"
+        if rec.get("cached"):
+            return f"  [magenta]◆[/] {who} [dim](cached)[/]"
+        if rec.get("error"):
+            return f"  [magenta]◆[/] {who} failed: {esc(rec['error'])}"
+        return f"  [magenta]◆[/] {who} [dim]({rec.get('ms')} ms)[/]"
+    if ev == "llm_provider_disabled":
+        return f"[yellow]![/] {esc(rec.get('provider'))} skipped for this session: {esc(rec.get('reason'))}"
+    if ev == "replanned":
+        steps = " → ".join(f"{s['id']} {s['tool']}" for s in rec.get("steps", []))
+        return f"[yellow]⟲[/] replanned after {esc(rec.get('after'))}: {esc(steps)}"
     if ev in ("internal_error", "tool_exception"):
         return f"[red]![/] {step} {esc(rec.get('error'))}".replace("  ", " ")
     return None
@@ -96,8 +109,15 @@ def _sink(rec: dict) -> None:
 
 # --- commands -----------------------------------------------------------------------------
 
-def _worker(cfg: Config) -> Worker:
-    return Worker(cfg, on_event=_sink)
+def _worker(cfg: Config, args, offline: bool = False) -> Worker:
+    """A Worker with the model chain, unless --no-llm. Offline means cached model replies only."""
+    if getattr(args, "critic", False):
+        cfg.llm.critic_enabled = True
+    offline = offline or getattr(args, "offline", False)
+    llm = None
+    if not getattr(args, "no_llm", False) and (offline or any(p.enabled for p in cfg.llm.providers)):
+        llm = LLMClient(cfg, offline=offline)
+    return Worker(cfg, llm=llm, on_event=_sink)
 
 
 def _show_question(state: TaskState) -> None:
@@ -140,26 +160,26 @@ def _outcome(worker: Worker, state: TaskState, show_question: bool = True) -> in
 
 
 def cmd_run(args, cfg: Config) -> int:
-    worker = _worker(cfg)
+    worker = _worker(cfg, args)
     state = worker.start(args.request)
     return _drive(worker, state, interactive=not args.non_interactive)
 
 
 def cmd_answer(args, cfg: Config) -> int:
-    worker = _worker(cfg)
+    worker = _worker(cfg, args)
     state = worker.answer(args.task, args.answer)
     return _drive(worker, state, interactive=not args.non_interactive)
 
 
 def cmd_resume(args, cfg: Config) -> int:
-    worker = _worker(cfg)
+    worker = _worker(cfg, args)
     state = worker.resume(args.task)
     return _drive(worker, state, interactive=not args.non_interactive)
 
 
 def cmd_replay(args, cfg: Config) -> int:
-    """Run a past task's request again, feeding it the answers that were given the first time."""
-    worker = _worker(cfg)
+    """Run a past task's request again with cached model replies only and the answers given the first time."""
+    worker = _worker(cfg, args, offline=True)
     old = worker.store.load(args.task)
     console.print(f"[dim]replaying {old.task_id}: {esc(old.request)}[/]")
     answers = [a["answer"] for a in old.answers]
@@ -301,9 +321,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
-    def interactive(p: argparse.ArgumentParser) -> None:
+    def interactive(p: argparse.ArgumentParser, models: bool = True) -> None:
         p.add_argument("--non-interactive", action="store_true",
                        help="never prompt; leave questions pending (exit code 3)")
+        if models:
+            p.add_argument("--no-llm", action="store_true", help="rules and templates only; no model calls")
+            p.add_argument("--offline", action="store_true", help="use cached model replies only")
+            p.add_argument("--critic", action="store_true", help="enable the critic model for this run")
 
     p = add("run", cmd_run, "run a task described in plain language")
     p.add_argument("request")
@@ -315,9 +339,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("resume", cmd_resume, "continue an interrupted task")
     p.add_argument("task")
     interactive(p)
-    p = add("replay", cmd_replay, "run a past task's request again with the same answers")
+    p = add("replay", cmd_replay, "run a past task again (cached model replies, same answers)")
     p.add_argument("task")
-    interactive(p)
+    interactive(p, models=False)
     p = add("status", cmd_status, "list recent tasks, or show one task's report")
     p.add_argument("task", nargs="?")
     p = add("trace", cmd_trace, "show a task's event trace")

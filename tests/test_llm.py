@@ -1,0 +1,269 @@
+"""The model layer: provider fallback rules (mocked HTTP), and how the agent uses and distrusts models."""
+
+import json
+
+import httpx
+import pytest
+from pydantic import BaseModel, SecretStr
+
+from tests.fakes import FakeLLM
+from worker.agent.executor import Worker
+from worker.agent.state import RunStore
+from worker.llm.client import LLMClient, LLMUnavailable, parse_json
+from worker.schemas import FinalStatus, TaskState
+
+HAPPY = "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm"
+HOSTS = {"generativelanguage.googleapis.com": "gemini", "api.groq.com": "groq", "openrouter.ai": "openrouter"}
+
+ACME_SNIPPETS = {"vendor": "ACME CORP", "invoice_number": "INV-1057", "invoice_date": "2026-09-28",
+                 "due_date": "2026-10-28", "subtotal": "3,750.00", "tax": "500.00", "total": "4,250.00",
+                 "currency": "USD"}
+
+
+def ref(target):
+    return {"$ref": target}
+
+
+def plan(*steps):
+    return {"steps": [{"id": i, "tool": t, "args": a} for i, t, a in steps]}
+
+
+GOOD_PLAN = plan(("p1", "find_documents", {"query": "Acme Corp"}), ("p2", "read_document", {"path": ref("p1.path")}),
+                 ("p3", "extract_fields", {"text": ref("p2.text")}), ("p4", "app_create", {"invoice": ref("p3.fields")}))
+
+
+class Answer(BaseModel):
+    answer: int
+
+
+def chat(content: str, status: int = 200, **headers) -> httpx.Response:
+    return httpx.Response(status, json={"choices": [{"message": {"content": content}}]}, headers=headers)
+
+
+class Script:
+    """MockTransport handler: scripted responses per provider, in order; records every request."""
+
+    def __init__(self, **queues):
+        self.queues = {name: list(items) for name, items in queues.items()}
+        self.requests: list[tuple[str, dict]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        name = HOSTS[request.url.host]
+        self.requests.append((name, json.loads(request.content)))
+        item = self.queues[name].pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+@pytest.fixture
+def keyed(cfg):
+    for p in cfg.llm.providers:
+        p.api_key = SecretStr("test-key") if p.name in ("gemini", "groq") else None
+    return cfg
+
+
+def session(cfg, script, offline=False, sleeps=None):
+    client = LLMClient(cfg, offline=offline, transport=httpx.MockTransport(script),
+                       sleep=(sleeps.append if sleeps is not None else lambda s: None))
+    store = RunStore(cfg.paths.runs_dir)
+    state = TaskState(task_id=store.new_task_id(), request="r", created_at="now")
+    return client.session(state, store.dir(state.task_id) / "llm", store.trace(state.task_id)), state
+
+
+# --- client ---------------------------------------------------------------------------------
+
+def test_parse_json_tolerates_fences_and_chatter():
+    assert parse_json('```json\n{"a": 1}\n```') == {"a": 1}
+    assert parse_json('Sure! Here it is: {"a": {"b": 2}} Hope that helps.') == {"a": {"b": 2}}
+    with pytest.raises(ValueError):
+        parse_json("no json here")
+
+
+def test_reply_is_validated_cached_and_logged(keyed):
+    script = Script(gemini=[chat('```json\n{"answer": 42}\n```')])
+    s, state = session(keyed, script)
+    assert s.complete_json("plan", "sys", "user", Answer) == (Answer(answer=42), "gemini")
+    assert s.complete_json("plan", "sys", "user", Answer)[0].answer == 42  # cache hit: no request
+    assert len(script.requests) == 1 and state.usage["llm_calls"] == 1
+    assert script.requests[0][1]["temperature"] == 0 and "response_format" not in script.requests[0][1]
+    logs = sorted(p.name for p in s.log_dir.iterdir())
+    assert logs == ["001-plan-gemini.json", "002-plan-gemini.json"]
+    assert "test-key" not in (s.log_dir / logs[0]).read_text()
+
+
+def test_invalid_reply_gets_one_repair_turn(keyed):
+    script = Script(gemini=[chat('{"answer": "lots"}'), chat('{"answer": 7}')])
+    s, state = session(keyed, script)
+    assert s.complete_json("plan", "sys", "user", Answer)[0].answer == 7
+    repair = script.requests[1][1]["messages"][-1]["content"]
+    assert "not valid" in repair and "answer" in repair
+    assert state.usage["llm_calls"] == 2
+
+
+def test_rejected_key_skips_the_provider_for_the_process(keyed):
+    script = Script(gemini=[httpx.Response(401, text="bad key")], groq=[chat('{"answer": 1}'), chat('{"answer": 2}')])
+    s, _ = session(keyed, script)
+    assert s.complete_json("plan", "sys", "a", Answer) == (Answer(answer=1), "groq")
+    assert "gemini" in s.client.disabled and "GEMINI_API_KEY" in s.client.disabled["gemini"]
+    assert s.complete_json("plan", "sys", "b", Answer)[1] == "groq"
+    assert [name for name, _ in script.requests] == ["gemini", "groq", "groq"]
+
+
+def test_short_rate_limit_waits_and_retries(keyed):
+    sleeps = []
+    script = Script(gemini=[chat("", 429, **{"Retry-After": "2"}), chat('{"answer": 3}')])
+    s, _ = session(keyed, script, sleeps=sleeps)
+    assert s.complete_json("plan", "sys", "u", Answer)[1] == "gemini"
+    assert sleeps == [2.0]
+
+
+def test_long_rate_limit_moves_to_the_next_provider(keyed):
+    sleeps = []
+    script = Script(gemini=[chat("", 429, **{"Retry-After": "60"})], groq=[chat('{"answer": 3}')])
+    s, _ = session(keyed, script, sleeps=sleeps)
+    assert s.complete_json("plan", "sys", "u", Answer)[1] == "groq" and sleeps == []
+
+
+def test_server_error_is_retried_once_then_next_provider(keyed):
+    sleeps = []
+    script = Script(gemini=[chat("", 503), chat("", 502)], groq=[chat('{"answer": 3}')])
+    s, _ = session(keyed, script, sleeps=sleeps)
+    assert s.complete_json("plan", "sys", "u", Answer)[1] == "groq" and sleeps == [1.0]
+
+
+def test_timeout_moves_to_the_next_provider(keyed):
+    script = Script(gemini=[httpx.ReadTimeout("slow")], groq=[chat('{"answer": 3}')])
+    s, _ = session(keyed, script)
+    assert s.complete_json("plan", "sys", "u", Answer)[1] == "groq"
+
+
+def test_all_providers_failing_raises_unavailable(keyed):
+    script = Script(gemini=[chat("garbage"), chat("still garbage")], groq=[httpx.ConnectError("down")])
+    s, _ = session(keyed, script)
+    with pytest.raises(LLMUnavailable, match="gemini: reply still invalid.*groq: connection error"):
+        s.complete_json("plan", "sys", "u", Answer)
+
+
+def test_call_budget_is_enforced(keyed):
+    keyed.budgets.max_llm_calls = 1
+    script = Script(gemini=[chat("garbage")])
+    s, state = session(keyed, script)
+    with pytest.raises(LLMUnavailable, match="budget"):
+        s.complete_json("plan", "sys", "u", Answer)
+    assert state.usage["llm_calls"] == 1 and not s.available("plan")
+
+
+def test_offline_mode_uses_the_cache_only(keyed):
+    s, _ = session(keyed, Script(gemini=[chat('{"answer": 5}')]))
+    s.complete_json("plan", "sys", "u", Answer)
+    offline, state = session(keyed, Script(), offline=True)
+    assert offline.complete_json("plan", "sys", "u", Answer)[0].answer == 5
+    with pytest.raises(LLMUnavailable, match="offline"):
+        offline.complete_json("plan", "sys", "other prompt", Answer)
+    assert state.usage["llm_calls"] == 0
+
+
+# --- the agent with a model -----------------------------------------------------------------
+
+def test_full_run_through_the_real_client(keyed, app_server):
+    def reply(request):
+        system = json.loads(request.content)["messages"][0]["content"]
+        if "classify" in system:
+            return chat(json.dumps({"intent": "process_invoice", "vendor": "Acme Corp", "invoice_number": None}))
+        if "plan a business task" in system:
+            return chat(json.dumps(GOOD_PLAN))
+        return chat(json.dumps(ACME_SNIPPETS))
+
+    calls = []
+    transport = httpx.MockTransport(lambda r: calls.append(r) or reply(r))
+    state = Worker(keyed, llm=LLMClient(keyed, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert (state.spec.source, state.plan.source, state.facts["extractor"]) == ("llm", "llm", "llm:gemini")
+    assert state.usage["llm_calls"] == 3 and len(calls) == 3
+    assert app_server.invoices()[0]["amount"] == "4250.00"
+
+    # the same request again, offline: every model reply comes from the cache
+    again = Worker(keyed, llm=LLMClient(keyed, offline=True, transport=httpx.MockTransport(reply))).start(HAPPY)
+    assert again.status == FinalStatus.SUCCESS and again.usage["llm_calls"] == 0
+    assert again.plan.source == "llm"
+
+
+def test_model_values_not_in_the_request_are_ignored(cfg, app_server):
+    llm = FakeLLM({"understand": [{"intent": "process_invoice", "vendor": "Acme Corporation"}]})
+    state = Worker(cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.NEEDS_INPUT and state.pending.field == "vendor"
+    assert any("'Acme Corporation' is not in the request" in n for n in state.notes)
+
+
+def test_valid_model_plan_is_used(cfg, app_server):
+    state = Worker(cfg, llm=FakeLLM({"plan": [GOOD_PLAN]})).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.plan.source == "llm" and [s.id for s in state.plan.steps] == ["p1", "p2", "p3", "p4"]
+
+
+def test_invalid_model_plan_gets_a_repair_then_the_template(cfg, app_server):
+    sneaky = plan(("p1", "find_documents", {"query": "Acme Corp"}), ("p2", "read_document", {"path": ref("p1.path")}),
+                  ("p3", "extract_fields", {"text": ref("p2.text"), "accept_issues": True}),
+                  ("p4", "app_create", {"invoice": ref("p3.fields")}))
+    llm = FakeLLM({"plan": [sneaky, sneaky]})
+    state = Worker(cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.plan.source == "template"
+    assert "can only be set by the user" in llm.prompts[1][2]  # the repair turn shows the errors
+    assert any("model plan not used" in n for n in state.notes)
+
+
+def _wrong_path_plan(prefix, after=None):
+    """Valid by schema, wrong at runtime: reads the vendor name as if it were a file path."""
+    src = after or f"{prefix}0"
+    steps = [] if after else [(f"{prefix}0", "find_documents", {"query": "Acme Corp"})]
+    return plan(*steps, (f"{prefix}1", "read_document", {"path": ref(f"{src}.vendor")}),
+                (f"{prefix}2", "extract_fields", {"text": ref(f"{prefix}1.text")}),
+                (f"{prefix}3", "app_create", {"invoice": ref(f"{prefix}2.fields")}))
+
+
+def test_runtime_argument_error_triggers_a_replan(cfg, app_server):
+    fixed = plan(("r1", "read_document", {"path": ref("p0.path")}), ("r2", "extract_fields", {"text": ref("r1.text")}),
+                 ("r3", "app_create", {"invoice": ref("r2.fields")}))
+    llm = FakeLLM({"plan": [_wrong_path_plan("p"), fixed]})
+    state = Worker(cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.usage["replans"] == 1
+    assert [(s.id, s.status) for s in state.plan.steps] == [
+        ("p0", "done"), ("p1", "failed"), ("r1", "done"), ("r2", "done"), ("r3", "done")]
+    assert "no such document" in llm.prompts[1][2]
+
+
+def test_replans_are_bounded(cfg, app_server):
+    llm = FakeLLM({"plan": [_wrong_path_plan("p"), _wrong_path_plan("q", after="p0"),
+                            _wrong_path_plan("r", after="p0")]})
+    state = Worker(cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.FAILED and "invalid_input" in state.reason
+    assert state.usage["replans"] == cfg.budgets.max_replans
+    assert app_server.invoices() == []
+
+
+def test_ungrounded_model_value_is_replaced_by_the_rules_value(cfg, app_server):
+    llm = FakeLLM({"extract": [{**ACME_SNIPPETS, "total": "9,999.00"}]})
+    state = Worker(cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.facts["extractor"] == "llm:fake" and state.facts["invoice"]["amount"] == "4250.00"
+    assert any("'9,999.00' is not in the document" in n for n in state.facts["extraction_notes"])
+
+
+def test_disagreeing_extractors_ask_the_user(cfg, app_server):
+    llm = FakeLLM({"extract": [{**ACME_SNIPPETS, "due_date": "2026-09-28"}]})
+    state = Worker(cfg, llm=llm).start(HAPPY)
+    assert state.status == FinalStatus.NEEDS_INPUT
+    assert "extractors disagree on the due date" in state.pending.question
+    assert app_server.invoices() == []
+
+
+def test_unavailable_models_fall_back_everywhere(cfg, app_server):
+    down = [LLMUnavailable("all providers down")]
+    state = Worker(cfg, llm=FakeLLM({"understand": down, "plan": down, "extract": down})).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert (state.spec.source, state.plan.source, state.facts["extractor"]) == ("rules", "template", "rules")
+    notes = " ".join(state.notes + state.facts["extraction_notes"])
+    assert "understanding" in notes and "model plan not used" in notes and "extraction" in notes

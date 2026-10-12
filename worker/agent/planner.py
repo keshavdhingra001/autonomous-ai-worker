@@ -2,7 +2,8 @@
 
 A step argument may be a reference to an earlier step's output, `{"$ref": "s1.path"}`, anywhere in
 its arguments (nested values included). Every plan, whoever wrote it, passes `validate_plan` before
-anything runs; a plan the code would reject is never executed.
+anything runs; a plan the code would reject is never executed. A model-written plan that fails
+validation gets one repair turn with the errors, then the intent's template is used instead.
 """
 
 from __future__ import annotations
@@ -13,9 +14,11 @@ from typing import Annotated, Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from worker.agent.intents import IntentDef
+from worker.agent.intents import INTENTS, IntentDef
 from worker.config import Config
-from worker.schemas import Plan, Step, TaskSpec
+from worker.llm.client import LLMUnavailable
+from worker.llm.prompts import PlanReply, plan_prompt, plan_repair_prompt, replan_prompt
+from worker.schemas import Plan, Step, TaskSpec, TaskState
 from worker.tools.base import Registry, user_only_args
 
 REF = "$ref"
@@ -149,5 +152,52 @@ def template_plan(spec: TaskSpec, intent: IntentDef, registry: Registry, cfg: Co
     return plan
 
 
-def make_plan(spec: TaskSpec, intent: IntentDef, registry: Registry, cfg: Config) -> Plan:
+def _to_steps(reply: PlanReply) -> list[Step]:
+    return [Step(id=s.id, tool=s.tool, args=s.args, purpose=s.purpose) for s in reply.steps]
+
+
+def _ask_valid_plan(session, system: str, user: str, check) -> tuple[list[Step], str]:
+    """Ask for a plan; if `check` finds problems, ask once more with them. Raises PlanError."""
+    reply, provider = session.complete_json("plan", system, user, PlanReply)
+    errors = check(_to_steps(reply))
+    if errors:
+        reply, provider = session.complete_json("plan", system, plan_repair_prompt(user, reply, errors), PlanReply)
+        errors = check(_to_steps(reply))
+        if errors:
+            raise PlanError(errors)
+    return _to_steps(reply), provider
+
+
+_EXAMPLE = TaskSpec(raw_request="Enter the latest invoice from Globex Ltd", intent="process_invoice",
+                    vendor="Globex Ltd")
+
+
+def llm_plan(spec: TaskSpec, intent: IntentDef, registry: Registry, cfg: Config, session) -> Plan:
+    max_steps = cfg.budgets.max_steps
+    system, user = plan_prompt(spec, registry.catalog(), intent.required_tools, max_steps,
+                               _EXAMPLE, INTENTS["process_invoice"].template(_EXAMPLE))
+    steps, provider = _ask_valid_plan(
+        session, system, user, lambda st: validate_plan(Plan(steps=st), registry, intent, max_steps))
+    return Plan(steps=steps, source="llm", provider=provider)
+
+
+def make_plan(spec: TaskSpec, intent: IntentDef, registry: Registry, cfg: Config, session=None,
+              notes: list[str] | None = None) -> Plan:
+    """A model-written plan when a model is available and its plan is valid, else the template."""
+    if session is not None and session.available("plan"):
+        try:
+            return llm_plan(spec, intent, registry, cfg, session)
+        except (LLMUnavailable, PlanError) as exc:
+            if notes is not None:
+                notes.append(f"model plan not used ({exc}); used the {intent.name} template")
     return template_plan(spec, intent, registry, cfg)
+
+
+def replan(state: TaskState, failed: Step, error: str, intent: IntentDef, registry: Registry, cfg: Config,
+           session) -> tuple[list[Step], str]:
+    """New steps to replace everything from the failed step on. Raises LLMUnavailable or PlanError."""
+    ran = [s for s in state.plan.steps if s.status in ("done", "failed")]
+    done = [s for s in ran if s.status == "done"]
+    system, user = replan_prompt(state.spec, registry.catalog(), cfg.budgets.max_steps, done, failed, error)
+    return _ask_valid_plan(session, system, user, lambda st: validate_plan(
+        Plan(steps=st), registry, intent, cfg.budgets.max_steps, prior=ran))

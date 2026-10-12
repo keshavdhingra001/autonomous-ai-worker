@@ -1,7 +1,9 @@
 """Turning a request into a TaskSpec.
 
-The rule-based reader covers the phrasings the supported tasks use. Which parameters are still
-missing is always computed here from the intent's requirements, never taken from a model.
+A model reads the request when one is available; the rule-based reader covers the phrasings the
+supported tasks use and is the fallback. Either way the result is checked here: a vendor or invoice
+number the model reports must literally appear in the request, and which parameters are still
+missing is always computed from the intent's requirements, never taken from a model.
 """
 
 from __future__ import annotations
@@ -9,6 +11,9 @@ from __future__ import annotations
 import re
 
 from worker.agent.intents import INTENTS
+from worker.domain import grounded
+from worker.llm.client import LLMUnavailable
+from worker.llm.prompts import UnderstandReply, understand_prompt
 from worker.schemas import TaskSpec
 
 _WORD = r"[A-Z][\w&'.-]*"
@@ -63,5 +68,26 @@ def rules_understand(request: str) -> TaskSpec:
     return spec
 
 
-def understand(request: str) -> TaskSpec:
-    return rules_understand(request)
+def understand(request: str, session=None, notes: list[str] | None = None) -> TaskSpec:
+    notes = notes if notes is not None else []
+    if session is None or not session.available("understand"):
+        return rules_understand(request)
+    system, user = understand_prompt(request, {name: d.description for name, d in INTENTS.items()})
+    try:
+        reply, _ = session.complete_json("understand", system, user, UnderstandReply)
+    except LLMUnavailable as exc:
+        notes.append(f"model unavailable for understanding the request ({exc}); used the rule-based reader")
+        return rules_understand(request)
+
+    values = {}
+    for name in ("vendor", "invoice_number"):
+        value = getattr(reply, name)
+        value = " ".join(value.split()) if value else None
+        if value and not grounded(value, request):
+            notes.append(f"the model's {name.replace('_', ' ')} {value!r} is not in the request; ignored")
+            value = None
+        values[name] = value
+    intent = reply.intent if reply.intent in INTENTS else "unsupported"
+    spec = TaskSpec(raw_request=request, intent=intent, source="llm", **values)
+    spec.missing = missing_params(spec)
+    return spec

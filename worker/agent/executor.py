@@ -18,17 +18,19 @@ import httpx
 from pydantic import ValidationError
 
 from worker.agent.intents import INTENTS
-from worker.agent.planner import PlanError, RefError, make_plan, resolve_refs
+from worker.agent.planner import PlanError, RefError, make_plan, replan, resolve_refs
 from worker.agent.report import summarize, write_report
 from worker.agent.state import MAX_ITEMS, RunStore, Trace, now_iso
 from worker.agent.understand import QUESTIONS, missing_params, understand
 from worker.config import Config
+from worker.llm.client import LLMUnavailable
 from worker.safety.policy import approval_reason
 from worker.schemas import Check, FinalStatus, Option, PendingInput, Step, TaskState, ToolResult
 from worker.tools.base import Registry, Tool, ToolContext, default_registry
 
 ABORT, APPROVE, DENY = "Abort", "Approve", "Deny"
 _UNCHANGED = ("already present", "no change")
+REPLANNABLE = {"invalid_input", "ref_error"}  # mistakes in a plan's arguments, which a new plan can fix
 _ABORT_WORDS = {"abort", "cancel", "stop", "quit", "exit"}
 _YES_WORDS = {"y", "yes", "approve", "approved", "ok", "okay", "proceed", "continue", "accept"}
 _NO_WORDS = {"n", "no", "deny", "denied", "reject"}
@@ -42,7 +44,7 @@ class BudgetExceeded(Exception):
 class _Run:
     state: TaskState
     trace: Trace
-    ctx: ToolContext
+    ctx: ToolContext  # ctx.llm is the task's model session, or None
     deadline: float
 
 
@@ -158,8 +160,9 @@ class Worker:
         handlers = {"understand": self._understand, "plan": self._plan,
                     "execute": self._execute, "verify": self._verify}
         try:
+            session = self.llm.session(state, self.store.dir(state.task_id) / "llm", trace) if self.llm else None
             with httpx.Client(base_url=self.cfg.app.base_url, timeout=self.cfg.budgets.tool_timeout_s) as http:
-                ctx = ToolContext(cfg=self.cfg, http=http, llm=None, state=state, emit=trace.emit)
+                ctx = ToolContext(cfg=self.cfg, http=http, llm=session, state=state, emit=trace.emit)
                 run = _Run(state, trace, ctx, time.monotonic() + self.cfg.budgets.task_timeout_s)
                 while state.status is None:
                     self._check_deadline(run)
@@ -211,7 +214,7 @@ class Worker:
     def _understand(self, run: _Run) -> None:
         state = run.state
         if state.spec is None:
-            state.spec = understand(state.request)
+            state.spec = understand(state.request, run.ctx.llm, state.notes)
             run.trace.emit("understood", **state.spec.model_dump(exclude={"raw_request"}))
         spec = state.spec
         if spec.intent not in INTENTS:
@@ -228,7 +231,8 @@ class Worker:
     def _plan(self, run: _Run) -> None:
         state = run.state
         try:
-            state.plan = make_plan(state.spec, INTENTS[state.spec.intent], self.registry, self.cfg)
+            state.plan = make_plan(state.spec, INTENTS[state.spec.intent], self.registry, self.cfg,
+                                   run.ctx.llm, state.notes)
         except PlanError as exc:
             return self._stop(state, run.trace, f"no valid plan: {exc}")
         run.trace.emit("planned", source=state.plan.source, provider=state.plan.provider,
@@ -263,6 +267,8 @@ class Worker:
                            f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:3])))
                 step.status, step.result = "failed", bad
                 trace.emit("step_result", step=step.id, tool=step.tool, status="error", error=bad.error)
+                if self._replan(run, step):
+                    continue
                 return self._stop(state, trace, f"step {step.id} ({step.tool}) has unusable arguments: "
                                                 f"{bad.error.message}")
 
@@ -299,8 +305,32 @@ class Worker:
                     kind="choice", question=result.question or "How should I continue?", step_id=step.id,
                     options=[*result.options, Option(label=ABORT)]))
             step.status = "failed"
+            if result.error.type in REPLANNABLE and self._replan(run, step):
+                continue
             return self._stop(state, trace, f"step {step.id} ({step.tool}) failed: "
                                             f"{result.error.type}: {result.error.message}")
+
+    def _replan(self, run: _Run, failed: Step) -> bool:
+        """Replace the rest of a model-written plan after `failed`. Template plans are never replanned."""
+        state, session = run.state, run.ctx.llm
+        if (state.plan.source != "llm" or session is None or not session.available("plan")
+                or state.usage["replans"] >= self.cfg.budgets.max_replans):
+            return False
+        state.usage["replans"] += 1
+        error = f"{failed.result.error.type}: {failed.result.error.message}"
+        try:
+            steps, provider = replan(state, failed, error, INTENTS[state.spec.intent], self.registry, self.cfg,
+                                     session)
+        except (LLMUnavailable, PlanError) as exc:
+            state.notes.append(f"replanning after step {failed.id} failed: {exc}")
+            run.trace.emit("replan_failed", step=failed.id, error=str(exc))
+            return False
+        state.plan.steps = [s for s in state.plan.steps if s.status in ("done", "failed")] + steps
+        state.notes.append(f"step {failed.id} failed ({error}); replanned the remaining steps ({provider})")
+        run.trace.emit("replanned", after=failed.id, provider=provider,
+                       steps=[s.model_dump(include={"id", "tool", "args", "purpose"}) for s in steps])
+        self.store.save(state)
+        return True
 
     def _run_tool(self, run: _Run, step: Step, tool: Tool, args) -> ToolResult:
         """Run one step, retrying retryable errors with backoff when repeating the call is safe."""

@@ -3,6 +3,10 @@
 Extractors only *locate* values: they return verbatim snippets from the document. Turning snippets
 into typed values, checking that every snippet really appears in the document (grounding), and
 validating the result is done here in plain code, the same way for every extractor.
+
+With a model available, both extractors run and are merged per field: a model value that is not in
+the document is never used (the rule-based value is used instead, with a note), and when both
+extractors found different values the user is asked before anything is written.
 """
 
 from __future__ import annotations
@@ -18,9 +22,13 @@ from worker.domain import (
     display_vendor,
     grounded,
     money_str,
+    norm_text,
+    norm_vendor,
     parse_date,
     parse_money,
 )
+from worker.llm.client import LLMUnavailable
+from worker.llm.prompts import extract_prompt
 from worker.schemas import Option, ToolResult
 from worker.tools.base import USER_ONLY, Tool, ToolContext
 
@@ -88,6 +96,45 @@ def rules_extract(text: str) -> Extraction:
                 ext.currency = m.group(0)
             break
     return ext
+
+
+def same_value(field: str, a: str, b: str) -> bool:
+    """Whether two snippets mean the same value for `field` (e.g. "4,250.00" and "USD 4,250.00")."""
+    try:
+        if field in ("subtotal", "tax", "total"):
+            return parse_money(a) == parse_money(b)
+        if field in ("invoice_date", "due_date"):
+            return parse_date(a) == parse_date(b)
+    except ValueError:
+        pass
+    if field == "vendor":
+        return norm_vendor(a) == norm_vendor(b)
+    if field == "currency":
+        return detect_currency(a) == detect_currency(b)
+    return norm_text(a) == norm_text(b)
+
+
+def merge_extractions(model: Extraction, rules: Extraction, text: str) -> tuple[Extraction, list[str], list[str]]:
+    """Per-field merge of a model extraction with the rule-based one. Returns (merged, notes, soft_issues)."""
+    merged, notes, soft = Extraction(), [], []
+    for field in Extraction.model_fields:
+        m, r = getattr(model, field), getattr(rules, field)
+        m_ok, r_ok = grounded(m, text), grounded(r, text)
+        label = field.replace("_", " ")
+        if m and not m_ok:
+            notes.append(f"the model's {label} {m!r} is not in the document; "
+                         + ("used the rule-based value" if r_ok else "left empty"))
+            value = r if r_ok else None
+        elif m_ok:
+            value = m
+            if r_ok and not same_value(field, m, r):
+                soft.append(f"extractors disagree on the {label}: the model read {m!r}, the rules read {r!r}")
+        else:
+            value = r if r_ok else None
+            if value:
+                notes.append(f"the model found no {label}; used the rule-based value {r!r}")
+        setattr(merged, field, value)
+    return merged, notes, soft
 
 
 def finalize(ext: Extraction, text: str, default_currency: str):
@@ -171,8 +218,9 @@ class ExtractFields(Tool):
                                     json_schema_extra=USER_ONLY)
 
     def run(self, args: Args, ctx: ToolContext) -> ToolResult:
-        ext, extractor, notes = self._extract(args.text, ctx)
-        fields, evidence, hard, soft, more_notes = finalize(ext, args.text, ctx.cfg.safety.default_currency)
+        ext, extractor, notes, soft = self._extract(args.text, ctx)
+        fields, evidence, hard, more_soft, more_notes = finalize(ext, args.text, ctx.cfg.safety.default_currency)
+        soft += more_soft
         notes += more_notes
         if hard:
             return ToolResult.fail("extraction_failed", "; ".join(hard))
@@ -188,5 +236,14 @@ class ExtractFields(Tool):
                    "accepted_issues": soft, "extraction_notes": notes},
         )
 
-    def _extract(self, text: str, ctx: ToolContext) -> tuple[Extraction, str, list[str]]:
-        return rules_extract(text), "rules", []
+    def _extract(self, text: str, ctx: ToolContext) -> tuple[Extraction, str, list[str], list[str]]:
+        """(extraction, extractor label, notes, soft issues)."""
+        rules = rules_extract(text)
+        if ctx.llm is None or not ctx.llm.available("extract"):
+            return rules, "rules", [], []
+        try:
+            model, provider = ctx.llm.complete_json("extract", *extract_prompt(text), Extraction)
+        except LLMUnavailable as exc:
+            return rules, "rules", [f"model unavailable for extraction ({exc}); used the rule-based extractor"], []
+        merged, notes, soft = merge_extractions(model, rules, text)
+        return merged, f"llm:{provider}", notes, soft

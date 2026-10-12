@@ -1,0 +1,39 @@
+"""Real model providers. Skipped unless .env has at least one key.
+
+    MEM_MAX=1G scripts/capped.sh .venv/bin/pytest -m live
+"""
+
+import pytest
+from dotenv import dotenv_values
+from pydantic import SecretStr
+
+from worker.agent.executor import Worker
+from worker.config import ROOT
+from worker.llm.client import LLMClient
+from worker.schemas import FinalStatus
+
+ENV = {k: v for k, v in dotenv_values(ROOT / ".env").items() if v} if (ROOT / ".env").exists() else {}
+KEYS = ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
+
+pytestmark = [pytest.mark.live, pytest.mark.skipif(not any(ENV.get(k) for k in KEYS), reason="no LLM keys in .env")]
+
+
+@pytest.fixture
+def live_cfg(cfg):
+    for p in cfg.llm.providers:
+        key = ENV.get(p.api_key_env or "")
+        p.api_key = SecretStr(key) if key else None
+        p.model = ENV.get(f"{p.name.upper()}_MODEL", p.model)
+    return cfg
+
+
+@pytest.mark.parametrize("request_, number", [
+    ("Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm", "INV-1057"),
+    ("Please book the newest Globex Ltd bill into accounts payable", "GX-2210"),
+])
+def test_live_run(live_cfg, app_server, request_, number):
+    state = Worker(live_cfg, llm=LLMClient(live_cfg)).start(request_)
+    assert state.status == FinalStatus.SUCCESS, f"{state.reason}\nnotes: {state.notes}"
+    assert state.spec.source == "llm", state.notes
+    assert app_server.invoices()[0]["invoice_number"] == number
+    assert state.usage["llm_calls"] <= live_cfg.budgets.max_llm_calls
