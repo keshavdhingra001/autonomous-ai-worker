@@ -16,7 +16,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from worker.domain import invoice_diff, norm_vendor, parse_money
+from worker.domain import invoice_diff, norm_invoice_number, norm_vendor, parse_money
 from worker.schemas import Invoice, Option, ToolError, ToolResult
 from worker.tools.base import USER_ONLY, Tool, ToolContext
 
@@ -56,9 +56,9 @@ def request(ctx: ToolContext, method: str, path: str, **kw) -> tuple[httpx.Respo
 
 
 def same_invoice(record: dict, vendor: str, number: str) -> bool:
-    """Same vendor (normalised) and same invoice number (case-insensitive)."""
+    """Same vendor (normalised) and same invoice number (case and a leading '#' ignored)."""
     return (norm_vendor(record["vendor"]) == norm_vendor(vendor)
-            and record["invoice_number"].strip().upper() == number.strip().upper())
+            and norm_invoice_number(record["invoice_number"]) == norm_invoice_number(number))
 
 
 def find_exact(ctx: ToolContext, vendor: str, number: str) -> tuple[dict | None, ToolError | None]:
@@ -121,7 +121,8 @@ class AppSearch(Tool):
         exact: bool = Field(False, description="match the vendor name exactly")
 
     def run(self, args: Args, ctx: ToolContext) -> ToolResult:
-        params = {k: v for k, v in {"vendor": args.vendor, "invoice_number": args.invoice_number,
+        number = norm_invoice_number(args.invoice_number) if args.invoice_number else None
+        params = {k: v for k, v in {"vendor": args.vendor, "invoice_number": number,
                                      "status": args.status}.items() if v}
         r, err = request(ctx, "GET", "/api/invoices", params=params)
         if err:

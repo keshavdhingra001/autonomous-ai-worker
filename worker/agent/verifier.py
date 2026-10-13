@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from worker.config import Config
-from worker.domain import INVOICE_FIELDS, grounded, invoice_diff, norm_vendor
+from worker.domain import INVOICE_FIELDS, grounded, invoice_diff, norm_invoice_number, norm_vendor
 from worker.schemas import Check, TaskSpec, TaskState, Verification
 from worker.tools.company_app import same_invoice
 from worker.tools.files import DocumentError, load_text, resolve_document, scan_documents
@@ -109,7 +109,7 @@ def _target_checks(spec: TaskSpec | None, target: dict[str, Any], cfg: Config) -
     """Was the selected record the one the request meant? Returns (checks, app readable)."""
     if spec and spec.invoice_number:
         return [Check(name="selected the requested invoice number",
-                      passed=target["invoice_number"].strip().upper() == spec.invoice_number.strip().upper(),
+                      passed=norm_invoice_number(target["invoice_number"]) == norm_invoice_number(spec.invoice_number),
                       expected=spec.invoice_number, actual=target["invoice_number"])], True
     code, body = read_app(cfg, "/api/invoices", {"vendor": target["vendor"]})
     if code is None or body is None:

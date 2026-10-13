@@ -365,6 +365,16 @@ def test_disagreeing_extractors_ask_the_user(cfg, app_server):
     assert app_server.invoices() == []
 
 
+def test_hash_before_the_invoice_number_is_no_disagreement(cfg, app_server):
+    # a real reply: the model copied "#GX-2210" from "Statement / Invoice #GX-2210"
+    llm = FakeLLM({"extract": [{"vendor": "Globex Ltd", "invoice_number": "#GX-2210", "invoice_date": "Sep 30, 2026",
+                                "due_date": "30 Oct 2026", "subtotal": "2,760.50", "tax": "220.00",
+                                "total": "$2,980.50", "currency": "$"}]})
+    state = Worker(cfg, llm=llm).start("Process the latest Globex Ltd invoice")
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.facts["extractor"] == "llm:fake" and app_server.invoices()[0]["invoice_number"] == "GX-2210"
+
+
 def test_unavailable_models_fall_back_everywhere(cfg, app_server):
     down = [LLMUnavailable("all providers down")]
     state = Worker(cfg, llm=FakeLLM({"understand": down, "plan": down, "extract": down})).start(HAPPY)

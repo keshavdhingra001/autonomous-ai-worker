@@ -49,6 +49,11 @@ def norm_vendor(name: str) -> str:
     return " ".join(re.sub(r"[^0-9a-z]+", " ", name.lower()).split())
 
 
+def norm_invoice_number(number: str) -> str:
+    """Invoice numbers as entered and compared: "#gx-2210" and "GX-2210" are the same number."""
+    return number.strip().lstrip("#").strip().upper()
+
+
 def display_vendor(name: str) -> str:
     name = " ".join(name.split()).strip(" .,:;")
     return name.title() if name.isupper() else name
@@ -156,7 +161,9 @@ def _canon(field: str, value: Any) -> Any:
         return parse_date(value).isoformat()
     if field == "vendor":
         return norm_vendor(str(value))
-    if field in ("currency", "invoice_number"):
+    if field == "invoice_number":
+        return norm_invoice_number(str(value))
+    if field == "currency":
         return str(value).strip().upper()
     return value
 

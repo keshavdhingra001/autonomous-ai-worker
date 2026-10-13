@@ -70,6 +70,16 @@ def test_requested_invoice_number_wins_over_latest(cfg, app_server, records):
     assert status_of(app_server, records["new"]) == "unpaid"
 
 
+def test_requested_invoice_number_with_a_hash_is_found(cfg, app_server, records):
+    llm = FakeLLM({"understand": [{"intent": "mark_invoice_paid", "vendor": "Acme Corp",
+                                   "invoice_number": "#INV-1041"}]})
+    state, _ = drive(Worker(cfg, llm=llm), "Mark invoice #INV-1041 from Acme Corp as paid", "approve")
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.spec.invoice_number == "INV-1041"
+    assert status_of(app_server, records["old"]) == "paid"
+    assert status_of(app_server, records["new"]) == "unpaid"
+
+
 def test_ambiguous_vendor_is_asked_then_approved(cfg, app_server, records):
     app_server.create(**{**ACME_1057, "vendor": "Acme Industries", "invoice_number": "AI-7781"})
     state, _ = drive(Worker(cfg), "Mark the latest Acme invoice as paid", "Acme Corp", "approve",

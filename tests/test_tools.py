@@ -145,6 +145,15 @@ def test_currency_snippets_agree_when_they_can_mean_the_same():
     assert not same_value("currency", "USD", "EUR")
 
 
+def test_hash_before_the_invoice_number_is_the_same_number():
+    assert same_value("invoice_number", "#GX-2210", "gx-2210")
+    assert not same_value("invoice_number", "GX-2210", "GX-2211")
+    text = (ROOT / "data" / "invoices" / "globex_GX-2210.txt").read_text(encoding="utf-8")
+    ext = rules_extract(text).model_copy(update={"invoice_number": "#GX-2210"})
+    fields, _, hard, _, _, _ = finalize(ext, text, "USD")
+    assert not hard and fields["invoice_number"] == "GX-2210"
+
+
 @pytest.mark.parametrize("total", ["KWD 1,234.567", "EUR 1.234,56", "EUR 1.000,00"])
 def test_amounts_that_do_not_fit_cents_are_refused_not_rounded(total):
     text = INVOICE + f"Total Due: {total}"

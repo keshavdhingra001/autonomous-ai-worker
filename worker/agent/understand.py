@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 
 from worker.agent.intents import INTENTS
-from worker.domain import grounded
+from worker.domain import grounded, norm_invoice_number
 from worker.llm.client import LLMUnavailable
 from worker.llm.prompts import UnderstandReply, understand_prompt
 from worker.schemas import TaskSpec
@@ -86,6 +86,8 @@ def understand(request: str, session=None, notes: list[str] | None = None) -> Ta
         if value and not grounded(value, request):
             notes.append(f"the model's {name.replace('_', ' ')} {value!r} is not in the request; ignored")
             value = None
+        if name == "invoice_number" and value:
+            value = norm_invoice_number(value) or None
         values[name] = value
     intent = reply.intent if reply.intent in INTENTS else "unsupported"
     spec = TaskSpec(raw_request=request, intent=intent, source="llm", **values)

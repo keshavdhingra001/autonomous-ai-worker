@@ -28,6 +28,7 @@ from worker.domain import (
     display_vendor,
     grounded,
     money_str,
+    norm_invoice_number,
     norm_text,
     norm_vendor,
     parse_date,
@@ -128,6 +129,8 @@ def same_value(field: str, a: str, b: str) -> bool:
         pass
     if field == "vendor":
         return norm_vendor(a) == norm_vendor(b)
+    if field == "invoice_number":
+        return norm_invoice_number(a) == norm_invoice_number(b)  # "#GX-2210" is GX-2210
     if field == "currency" and (currency_codes(a) or currency_codes(b)):
         return bool(currency_codes(a) & currency_codes(b))  # "$" and "USD" agree, "USD" and "EUR" do not
     return norm_text(a) == norm_text(b)
@@ -179,7 +182,9 @@ def finalize(ext: Extraction, text: str, default_currency: str, currency: str | 
         return {}, evidence, hard, soft, notes, []
 
     fields["vendor"] = display_vendor(ext.vendor)
-    fields["invoice_number"] = ext.invoice_number.strip().upper()
+    fields["invoice_number"] = norm_invoice_number(ext.invoice_number)
+    if not fields["invoice_number"]:
+        hard.append(f"invoice number {ext.invoice_number!r} has no number in it")
     try:
         amount = parse_money(ext.total, exact=True)
         if amount <= 0:

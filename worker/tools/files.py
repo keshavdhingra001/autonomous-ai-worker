@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pypdf import PdfReader
 
 from worker.config import Config
-from worker.domain import display_vendor, norm_vendor, parse_date
+from worker.domain import display_vendor, norm_invoice_number, norm_vendor, parse_date
 from worker.schemas import Option, ToolResult
 from worker.tools.base import USER_ONLY, Tool, ToolContext
 from worker.tools.extract import rules_extract
@@ -116,7 +116,8 @@ class FindDocuments(Tool):
                                   [Option(label=v, args={"query": v, "exact": True}) for v in vendors])
 
         if args.invoice_number:
-            chosen = [d for d in matches if (d.invoice_number or "").upper() == args.invoice_number.upper()]
+            number = norm_invoice_number(args.invoice_number)
+            chosen = [d for d in matches if norm_invoice_number(d.invoice_number or "") == number]
             if not chosen:
                 return ToolResult.fail("not_found", f"no invoice {args.invoice_number} from {vendors[0]}")
             pick, how = chosen[0], "invoice number given in the request"
