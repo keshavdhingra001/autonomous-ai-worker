@@ -14,7 +14,7 @@ from typing import Annotated, Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from worker.agent.intents import INTENTS, IntentDef
+from worker.agent.intents import IntentDef
 from worker.config import Config
 from worker.llm.client import LLMUnavailable
 from worker.llm.prompts import PlanReply, plan_prompt, plan_repair_prompt, replan_prompt
@@ -175,14 +175,10 @@ def _ask_valid_plan(session, system: str, user: str, check) -> tuple[list[Step],
     return _to_steps(reply), provider
 
 
-_EXAMPLE = TaskSpec(raw_request="Enter the latest invoice from Globex Ltd", intent="process_invoice",
-                    vendor="Globex Ltd")
-
-
 def llm_plan(spec: TaskSpec, intent: IntentDef, registry: Registry, cfg: Config, session) -> Plan:
     max_steps = cfg.budgets.max_steps
     system, user = plan_prompt(spec, registry.catalog(), intent.required_tools, max_steps,
-                               _EXAMPLE, INTENTS["process_invoice"].template(_EXAMPLE))
+                               intent.example, intent.template(intent.example))
     steps, provider = _ask_valid_plan(
         session, system, user, lambda st: validate_plan(Plan(steps=st), registry, intent, max_steps))
     return Plan(steps=steps, source="llm", provider=provider)

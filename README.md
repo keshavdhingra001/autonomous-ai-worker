@@ -357,7 +357,8 @@ The second task, "Mark the latest Acme Corp invoice as paid", was added without 
 executor, planner, tools or policy. Files changed:
 
 - `worker/agent/intents.py`: the `mark_invoice_paid` intent (required parameter `vendor`, required
-  tool `app_update`, template `app_search pick=latest → app_update {status: paid}`, description).
+  tool `app_update`, template `app_search pick=latest → app_update {status: paid}`, description, and
+  an example request, whose template plan is the worked example a model plans from).
 - `worker/agent/verifier.py`: `verify_mark_paid` (the record is the requested or the latest one, it
   is the one that was updated, its status is `paid`, every other field is unchanged).
 - `tests/test_mark_paid.py` and a live test in `tests/test_live.py`.

@@ -25,6 +25,7 @@ class IntentDef:
     template: Callable[[TaskSpec], list[Step]]
     verify: Callable[[TaskState, Config], Verification]
     describe: Callable[[TaskState], str]
+    example: TaskSpec  # a request of this kind; with its template plan, the worked example a model plans from
 
 
 def ref(target: str) -> dict[str, str]:
@@ -83,6 +84,8 @@ INTENTS: dict[str, IntentDef] = {
         template=_process_invoice_plan,
         verify=verify_invoice_entry,
         describe=_describe_invoice_entry,
+        example=TaskSpec(raw_request="Enter the latest invoice from Globex Ltd", intent="process_invoice",
+                         vendor="Globex Ltd"),
     ),
     "mark_invoice_paid": IntentDef(
         name="mark_invoice_paid",
@@ -92,5 +95,7 @@ INTENTS: dict[str, IntentDef] = {
         template=_mark_paid_plan,
         verify=verify_mark_paid,
         describe=_describe_mark_paid,
+        example=TaskSpec(raw_request="Mark the latest Globex Ltd invoice as paid", intent="mark_invoice_paid",
+                         vendor="Globex Ltd"),
     ),
 }

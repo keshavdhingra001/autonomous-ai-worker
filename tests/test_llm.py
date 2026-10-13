@@ -390,6 +390,15 @@ def test_a_plan_cached_from_a_local_model_is_not_reused_once_the_cloud_plans(cfg
     assert state.plan.provider == "groq" and calls == [("groq", "plan")]  # reading and extraction were cached
 
 
+def test_the_planning_example_is_a_task_of_the_same_kind(cfg, app_server):
+    """A small model copies the example: a mark-paid task once got the invoice-entry example and its
+    plans were rejected every time."""
+    llm = FakeLLM({"plan": [MARK_PAID_PLAN]})
+    Worker(cfg, llm=llm).start("Mark the latest Acme Corp invoice as paid")
+    example = next(system for role, system, _ in llm.prompts if role == "plan").split("Example. Task:")[1]
+    assert '"mark_invoice_paid"' in example and "app_update" in example and "find_documents" not in example
+
+
 def test_time_waiting_on_models_does_not_count_against_the_time_limit(cfg, app_server):
     cfg.budgets.task_timeout_s = 0.0
     llm = FakeLLM({})
