@@ -363,7 +363,8 @@ connection error does too, and skips that provider for 30 s; a 429 waits once if
 most 10 s, otherwise moves on and skips that provider for as long as it asks (60 s if it does not
 say, at most 15 min); a 5xx is retried once; 401/403/404 skips that provider for the rest of the
 process; an invalid reply gets one repair turn. Replies are cached on disk, so `worker replay <task>`
-reruns a task offline with the same model answers.
+reruns a task offline with the same model answers. A plan the planner rejected is removed from the
+cache, so the next run asks a model again instead of getting the same plan back.
 
 ## CLI
 

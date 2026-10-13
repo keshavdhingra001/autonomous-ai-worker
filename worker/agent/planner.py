@@ -157,13 +157,20 @@ def _to_steps(reply: PlanReply) -> list[Step]:
 
 
 def _ask_valid_plan(session, system: str, user: str, check) -> tuple[list[Step], str]:
-    """Ask for a plan; if `check` finds problems, ask once more with them. Raises PlanError."""
+    """Ask for a plan; if `check` finds problems, ask once more with them. Raises PlanError.
+
+    A rejected plan is dropped from the reply cache, so a later run asks a model again instead of
+    getting the same rejected plan back.
+    """
     reply, provider = session.complete_json("plan", system, user, PlanReply)
     errors = check(_to_steps(reply))
     if errors:
-        reply, provider = session.complete_json("plan", system, plan_repair_prompt(user, reply, errors), PlanReply)
+        session.forget("plan", system, user, PlanReply)
+        repair = plan_repair_prompt(user, reply, errors)
+        reply, provider = session.complete_json("plan", system, repair, PlanReply)
         errors = check(_to_steps(reply))
         if errors:
+            session.forget("plan", system, repair, PlanReply)
             raise PlanError(errors)
     return _to_steps(reply), provider
 

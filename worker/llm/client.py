@@ -157,6 +157,9 @@ class LLMClient:
         tmp.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 
+    def cache_drop(self, key: str) -> None:
+        (self.cache_dir / f"{key}.json").unlink(missing_ok=True)
+
 
 class LLMSession:
     """Per task: enforces the call budget and writes the call log."""
@@ -178,6 +181,10 @@ class LLMSession:
             return True  # replies may be cached; a miss raises LLMUnavailable
         counter, limit = self._budget(role)
         return self.state.usage.get(counter, 0) < limit and self.client.has_role(role)
+
+    def forget(self, role: str, system: str, user: str, schema: type[BaseModel]) -> None:
+        """Drop a cached reply that the caller rejected."""
+        self.client.cache_drop(self.client.cache_key(role, system, user, schema))
 
     def complete_json(self, role: str, system: str, user: str, schema: type[BaseModel],
                       avoid: str | None = None) -> tuple[BaseModel, str]:

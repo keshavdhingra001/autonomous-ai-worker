@@ -294,6 +294,28 @@ def test_full_run_through_the_real_client(keyed, app_server):
     assert again.plan.source == "llm"
 
 
+def test_rejected_plans_are_not_served_from_the_cache(keyed, app_server):
+    no_write = plan(("p1", "find_documents", {"query": "Acme Corp"}))  # never calls app_create
+    plans = [no_write, no_write, GOOD_PLAN]
+
+    def reply(request):
+        system = json.loads(request.content)["messages"][0]["content"]
+        if "classify" in system:
+            return chat(json.dumps({"intent": "process_invoice", "vendor": "Acme Corp", "invoice_number": None}))
+        if "plan a business task" in system:
+            return chat(json.dumps(plans.pop(0)))
+        return chat(json.dumps(ACME_SNIPPETS))
+
+    first = Worker(keyed, llm=LLMClient(keyed, transport=httpx.MockTransport(reply))).start(HAPPY)
+    assert first.status == FinalStatus.SUCCESS and first.plan.source == "template"
+
+    calls = []
+    transport = httpx.MockTransport(lambda r: calls.append(r) or reply(r))
+    again = Worker(keyed, llm=LLMClient(keyed, transport=transport)).start(HAPPY)
+    assert again.status == FinalStatus.SUCCESS and again.plan.source == "llm"
+    assert len(calls) == 1 and plans == []  # only the plan was asked again; the rest came from the cache
+
+
 def test_model_values_not_in_the_request_are_ignored(cfg, app_server):
     llm = FakeLLM({"understand": [{"intent": "process_invoice", "vendor": "Acme Corporation"}]})
     state = Worker(cfg, llm=llm).start(HAPPY)

@@ -33,6 +33,9 @@ class FakeSession:
     def available(self, role: str) -> bool:
         return bool(self.llm.replies[role])
 
+    def forget(self, role, system, user, schema):
+        pass  # nothing is cached
+
     def complete_json(self, role, system, user, schema, avoid=None):
         self.llm.prompts.append((role, system, user))
         self.llm.avoided.append((role, avoid))
