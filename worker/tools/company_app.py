@@ -3,7 +3,10 @@
 Write tools are idempotent by construction:
   1. look for an existing record first (vendor + invoice number), and skip the write if it is there;
   2. send an Idempotency-Key derived from the content, so a repeated POST replays instead of duplicating;
-  3. when a write's outcome is unknown (timeout, 5xx), read back before reporting failure.
+  3. when a write's outcome is unknown (timeout, 5xx), read back before reporting failure;
+  4. right before a request leaves, report the record as it was (`ctx.sending`); when the outcome was
+     lost (a crash, or a read-back that failed too), `reconcile` reads the app and credits the write to
+     this task only if its change is there and nothing else about the record changed.
 HTTP failures become typed ToolErrors with a `retryable` flag; nothing here raises on a bad response.
 """
 
@@ -16,7 +19,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from worker.domain import invoice_diff, norm_invoice_number, norm_vendor, parse_money
+from worker.domain import INVOICE_FIELDS, invoice_diff, norm_invoice_number, norm_vendor, parse_money
 from worker.schemas import Invoice, Option, ToolError, ToolResult
 from worker.tools.base import USER_ONLY, Tool, ToolContext
 
@@ -93,6 +96,7 @@ def patch_with_readback(ctx: ToolContext, record_id: int, changes: dict[str, Any
         outcome = "no change needed (already applied)"
         return ToolResult.ok({"id": record_id, "record": current, "outcome": outcome},
                              {"record_id": record_id, "write_outcome": outcome})
+    ctx.sending(current)
     r, err = request(ctx, "PATCH", f"/api/invoices/{record_id}", json=todo)
     if err and err.retryable:  # outcome unknown: read back before reporting anything
         r2, err2 = request(ctx, "GET", f"/api/invoices/{record_id}")
@@ -105,6 +109,27 @@ def patch_with_readback(ctx: ToolContext, record_id: int, changes: dict[str, Any
         return ToolResult(status="error", error=err)
     return ToolResult.ok({"id": record_id, "record": r.json(), "outcome": "updated"},
                          {"record_id": record_id, "write_outcome": "updated", "changes": todo})
+
+
+def reconcile_patch(ctx: ToolContext, record_id: int, changes: dict[str, Any],
+                    before: dict[str, Any]) -> ToolResult | None:
+    """Did a PATCH sent when the record looked like `before` land? Yes only if every change is in place
+    now, was not before, and every other field is as it was."""
+    r, err = request(ctx, "GET", f"/api/invoices/{record_id}")
+    if err and err.type == "not_found":
+        return None  # the record is gone: the normal path reports it
+    if err:
+        return ToolResult(status="error", error=err)
+    current = r.json()
+    sent = {k: v for k, v in changes.items() if not _same(k, v, before.get(k))}
+    others = [f for f in (*INVOICE_FIELDS, "status") if f not in changes]
+    if not sent or not all(_same(k, v, current.get(k)) for k, v in changes.items()) or not all(
+            _same(f, before.get(f), current.get(f)) for f in others):
+        return None
+    outcome = "updated by an earlier attempt (confirmed by read-back)"
+    ctx.emit("read_back", record_id=record_id, after="lost outcome", confirmed=True)
+    return ToolResult.ok({"id": record_id, "record": current, "outcome": outcome},
+                         {"record_id": record_id, "write_outcome": outcome, "changes": sent})
 
 
 class AppSearch(Tool):
@@ -196,6 +221,7 @@ class AppCreate(Tool):
                 [Option(label=f"Overwrite record #{existing['id']} with the invoice values",
                         args={"on_conflict": "update"})])
 
+        ctx.sending(None)
         r, err = request(ctx, "POST", "/api/invoices", json=payload,
                          headers={"Idempotency-Key": idempotency_key(payload)})
         if err is None:
@@ -212,6 +238,20 @@ class AppCreate(Tool):
             return ToolResult(status="error", error=err)
         return ToolResult.ok({"id": rec["id"], "record": rec, "outcome": outcome},
                              {"record_id": rec["id"], "write_outcome": outcome})
+
+    def reconcile(self, args: Args, before: dict[str, Any] | None, ctx: ToolContext) -> ToolResult | None:
+        payload = Invoice.model_validate(args.invoice).model_dump(mode="json")
+        if before is not None:  # it was overwriting this record
+            return reconcile_patch(ctx, before["id"], {k: payload[k] for k in invoice_diff(payload, before)}, before)
+        found, err = find_exact(ctx, payload["vendor"], payload["invoice_number"])
+        if err:
+            return ToolResult(status="error", error=err)
+        if found is None or invoice_diff(payload, found):
+            return None  # not created (or someone else's record is there): the normal path handles it
+        outcome = "created by an earlier attempt (confirmed by read-back)"
+        ctx.emit("read_back", invoice=payload["invoice_number"], after="lost outcome", confirmed=True)
+        return ToolResult.ok({"id": found["id"], "record": found, "outcome": outcome},
+                             {"record_id": found["id"], "write_outcome": outcome})
 
 
 class AppUpdate(Tool):
@@ -231,3 +271,6 @@ class AppUpdate(Tool):
             return ToolResult.fail("invalid_input", f"cannot change {sorted(bad) or 'nothing'}; "
                                                     f"allowed: {sorted(UPDATABLE)}")
         return patch_with_readback(ctx, args.id, args.changes)
+
+    def reconcile(self, args: Args, before: dict[str, Any] | None, ctx: ToolContext) -> ToolResult | None:
+        return reconcile_patch(ctx, args.id, args.changes, before or {})

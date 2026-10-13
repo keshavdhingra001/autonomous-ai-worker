@@ -7,7 +7,9 @@ idempotent.
 
 Right before any write: the company-app records it depends on are read again, its resolved values
 must pass the intent's write rule (or nothing is written, whatever the plan said), and an approval
-counts only for the exact write it was given for.
+counts only for the exact write it was given for. Right before the request leaves, what is being
+sent is saved (`sent_writes`); if its outcome is lost (a crash, a failed read-back), the app is read
+before anything is sent or asked again, and a write that landed is completed as this task's own.
 """
 
 from __future__ import annotations
@@ -41,6 +43,10 @@ _NO_WORDS = {"n", "no", "deny", "denied", "reject"}
 
 
 class BudgetExceeded(Exception):
+    pass
+
+
+def _not_sending(before: dict | None) -> None:
     pass
 
 
@@ -286,6 +292,19 @@ class Worker:
                     step.result = ToolResult.fail("interrupted", "interrupted mid-run; not safe to repeat")
                     return self._stop(state, trace, f"step {step.id} ({step.tool}) was interrupted and is not "
                                                     "safe to repeat; check the company app manually")
+                if step.id in state.sent_writes:  # its request may have reached the app: look before anything else
+                    landed = self._lost_write(run, step, tool)
+                    if landed is not None and landed.status == "ok":
+                        state.notes.append(f"step {step.id} ({step.tool}) was interrupted after sending its write; "
+                                           "the company app shows it landed, so it was not sent or asked again")
+                        self._done(state, step, tool, landed)
+                        continue
+                    if landed is not None:
+                        step.status, step.result = "failed", landed
+                        return self._stop(state, trace, f"step {step.id} ({step.tool}) was interrupted after sending "
+                                                        "its write, and the company app cannot be read to tell whether "
+                                                        f"it landed ({landed.error.type}: {landed.error.message}); "
+                                                        "nothing was sent again; check the company app")
                 state.notes.append(f"step {step.id} ({step.tool}) was interrupted and re-run on resume "
                                    "(safe: the tool is idempotent)")
 
@@ -320,6 +339,7 @@ class Worker:
                         kind="approval", step_id=step.id, fingerprint=exact,
                         question=f"Step {step.id} ({step.purpose or step.tool}) needs approval: {reason}. Approve?",
                         options=[Option(label=APPROVE), Option(label=DENY)]))
+                run.ctx.sending = self._journal(run, step, exact, reason is not None, values)
 
             if step.status == "pending":
                 if state.usage["steps"] >= self.cfg.budgets.max_steps:
@@ -329,15 +349,11 @@ class Worker:
                 self.store.save(state)  # a crash from here on leaves the step visibly "running"
 
             result = self._run_tool(run, step, tool, args)
+            run.ctx.sending = _not_sending
+            state.sent_writes.pop(step.id, None)  # its outcome is known now
             step.result = result
             if result.status == "ok":
-                step.status = "done"
-                state.facts.update(result.facts)
-                if tool.side_effect == "write":
-                    outcome = str(result.data.get("outcome", "done"))
-                    state.writes.append({"step": step.id, "tool": step.tool, "record_id": result.data.get("id"),
-                                         "outcome": outcome, "changed": not outcome.startswith(_UNCHANGED)})
-                self.store.save(state)
+                self._done(state, step, tool, result)
                 continue
             if result.status == "needs_input":
                 step.status = "pending"
@@ -349,6 +365,52 @@ class Worker:
                 continue
             return self._stop(state, trace, f"step {step.id} ({step.tool}) failed: "
                                             f"{result.error.type}: {result.error.message}")
+
+    def _done(self, state: TaskState, step: Step, tool: Tool, result: ToolResult) -> None:
+        step.status, step.result = "done", result
+        state.facts.update(result.facts)
+        if tool.side_effect == "write":
+            outcome = str(result.data.get("outcome", "done"))
+            state.writes.append({"step": step.id, "tool": step.tool, "record_id": result.data.get("id"),
+                                 "outcome": outcome, "changed": not outcome.startswith(_UNCHANGED)})
+        self.store.save(state)
+
+    def _journal(self, run: _Run, step: Step, exact: str, needs_approval: bool,
+                 values: dict) -> Callable[[dict | None], None]:
+        """The `ctx.sending` callback for one write: saves what is being sent before the request leaves."""
+        def sending(before: dict | None) -> None:
+            run.state.sent_writes[step.id] = {"fingerprint": exact, "needs_approval": needs_approval,
+                                              "args": values, "before": before}
+            self.store.save(run.state)
+
+        return sending
+
+    def _lost_write(self, run: _Run, step: Step, tool: Tool) -> ToolResult | None:
+        """Whether the write `step` sent before an interruption landed, read from the company app (with
+        retries), never from what this task recorded. Only the write that was approved and still passes the
+        task's write rule can be credited. An ok result: it landed. An error: the app cannot tell. None: it
+        did not land, or cannot be credited; the step then runs again the normal way."""
+        state = run.state
+        sent = state.sent_writes.pop(step.id)
+        approved = not sent["needs_approval"] or state.approved_writes.get(step.id) == sent["fingerprint"]
+        problem, _ = check_write(INTENTS[state.spec.intent], state, tool.name, sent["args"], self.cfg)
+        if problem or not approved:
+            run.trace.emit("write_reconciled", step=step.id, verdict="not credited",
+                           reason=problem or "not the write that was approved")
+            return None
+        b = self.cfg.budgets
+        backoff = b.retry_backoff_s or [0.0]
+        args = tool.Args.model_validate(sent["args"])
+        for attempt in range(1, b.max_retries + 1):
+            result = tool.reconcile(args, sent["before"], run.ctx)
+            if result is None or result.status == "ok" or not result.error.retryable or attempt == b.max_retries:
+                break
+            time.sleep(backoff[min(attempt - 1, len(backoff) - 1)])
+        verdict = "not landed as sent" if result is None else "landed" if result.status == "ok" else "unknown"
+        run.trace.emit("write_reconciled", step=step.id, verdict=verdict)
+        if verdict == "unknown":
+            state.sent_writes[step.id] = sent  # still unknown: keep the record of what was sent
+        return result
 
     def _refresh_reads(self, run: _Run, write: Step) -> bool:
         """Read the company app again right before a write: the task may have waited a long time for an
@@ -428,8 +490,12 @@ class Worker:
             run.trace.emit("step_started", step=step.id, tool=step.tool, attempt=attempt,
                            args=args.model_dump(mode="json", exclude_unset=True))
             t0 = time.monotonic()
+            sent = run.state.sent_writes.get(step.id) if attempt > 1 else None
             try:
-                result = tool.run(args, run.ctx)
+                # the last attempt sent its request and lost the outcome: look in the app before sending again
+                result = tool.reconcile(args, sent["before"], run.ctx) if sent else None
+                if result is None:
+                    result = tool.run(args, run.ctx)
             except Exception as exc:  # a tool bug is a non-retryable failure of that step, not of the worker
                 run.trace.emit("tool_exception", step=step.id, error=f"{type(exc).__name__}: {exc}",
                                traceback=_traceback())

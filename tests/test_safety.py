@@ -404,6 +404,142 @@ def test_changed_arguments_after_approval_are_asked_again(cfg, app_server):
     assert state.pending.fingerprint != w.store.load(state.task_id).approved_writes["s4"]
 
 
+# --- a write whose outcome was lost (a crash, or a failed read-back) ---------------------------
+
+class DiesAfterWriting(AppUpdate):
+    def run(self, args, ctx):
+        super().run(args, ctx)
+        raise KeyboardInterrupt  # the update landed; the process died before recording it
+
+
+class DiesWhileSending(AppUpdate):
+    def run(self, args, ctx):
+        journal = ctx.sending
+
+        def sending(before):
+            journal(before)
+            raise KeyboardInterrupt  # what is being sent is on disk; the process dies before the request leaves
+
+        ctx.sending = sending
+        return super().run(args, ctx)
+
+
+class CountsRuns(AppUpdate):
+    runs = 0
+
+    def run(self, args, ctx):
+        CountsRuns.runs += 1
+        return super().run(args, ctx)
+
+
+def approve_then_die(cfg, update_tool):
+    w = Worker(cfg, registry=Registry([AppSearch(), update_tool]))
+    state = w.start(LATEST)
+    with pytest.raises(KeyboardInterrupt):
+        w.answer(state.task_id, "approve")
+    return state.task_id
+
+
+def test_update_that_landed_before_a_crash_is_completed_on_resume(cfg, app_server, two):
+    task = approve_then_die(cfg, DiesAfterWriting())
+    assert status_of(app_server, two["new"]) == "paid"
+    w = Worker(cfg)
+    state = w.resume(task)
+    assert state.status == FinalStatus.SUCCESS, state.reason  # no second approval question
+    assert len(events(w, state, "question")) == 1 and [e["verdict"] for e in events(w, state, "write_reconciled")] == [
+        "landed"]
+    [write] = state.writes
+    assert write["outcome"].startswith("updated by an earlier attempt") and write["changed"]
+    assert state.sent_writes == {} and status_of(app_server, two["old"]) == "unpaid"
+
+
+def test_update_that_never_left_is_sent_on_resume_under_the_same_approval(cfg, app_server, two):
+    task = approve_then_die(cfg, DiesWhileSending())
+    assert status_of(app_server, two["new"]) == "unpaid"
+    w = Worker(cfg)
+    state = w.resume(task)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert len(events(w, state, "question")) == 1
+    assert [e["verdict"] for e in events(w, state, "write_reconciled")] == ["not landed as sent"]
+    assert state.writes[0]["outcome"] == "updated" and status_of(app_server, two["new"]) == "paid"
+
+
+def test_record_changed_by_someone_else_after_a_crash_is_not_credited(cfg, app_server, two):
+    task = approve_then_die(cfg, DiesAfterWriting())
+    httpx.patch(f"{app_server.url}/api/invoices/{two['new']['id']}", json={"amount": "4300.00"}).raise_for_status()
+    w = Worker(cfg)
+    state = w.resume(task)
+    assert state.status == NEEDS and state.pending.kind == "approval"
+    assert "amount 4300.00 USD" in state.pending.question and "current status paid" in state.pending.question
+    assert [e["verdict"] for e in events(w, state, "write_reconciled")] == ["not landed as sent"]
+    assert state.writes == []
+
+
+def test_unreadable_app_after_a_crash_sends_nothing_again(cfg, app_server, two):
+    task = approve_then_die(cfg, DiesAfterWriting())
+    app_server.fault("get", "error", count=-1)
+    CountsRuns.runs = 0
+    w = Worker(cfg, registry=Registry([AppSearch(), CountsRuns()]))
+    state = w.resume(task)
+    assert state.status == FinalStatus.FAILED and "cannot be read to tell whether it landed" in state.reason
+    assert CountsRuns.runs == 0 and state.writes == [] and "s2" in state.sent_writes
+    assert [e["verdict"] for e in events(w, state, "write_reconciled")] == ["unknown"]
+
+
+def test_a_sent_write_that_was_not_the_approved_one_is_not_credited(cfg, app_server, two):
+    task = approve_then_die(cfg, DiesAfterWriting())
+    w = Worker(cfg)
+    saved = w.store.load(task)
+    saved.sent_writes["s2"]["fingerprint"] = "0" * 32  # what was sent is not what the person approved
+    w.store.save(saved)
+    state = w.resume(task)
+    assert state.status == NEEDS and state.pending.kind == "approval"  # asked again, not credited
+    assert [e["verdict"] for e in events(w, state, "write_reconciled")] == ["not credited"]
+
+
+class LosesTheReply(AppUpdate):
+    lost = False
+
+    def run(self, args, ctx):
+        result = super().run(args, ctx)
+        if not LosesTheReply.lost:
+            LosesTheReply.lost = True  # the update landed, but the reply and the read-back were both lost
+            return ToolResult.fail("timeout", "PATCH timed out and the read-back failed too", retryable=True)
+        return result
+
+
+def test_retry_after_a_lost_reply_credits_the_earlier_attempt(cfg, app_server, two):
+    LosesTheReply.lost = False
+    w = Worker(cfg, registry=Registry([AppSearch(), LosesTheReply()]))
+    state, _ = drive(w, LATEST, "approve", expect_questions=["approval"])
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    [write] = state.writes
+    assert write["outcome"].startswith("updated by an earlier attempt") and write["changed"]
+    assert state.plan.steps[1].attempts == 2
+
+
+class DiesAfterOverwriting(AppCreate):
+    def run(self, args, ctx):
+        result = super().run(args, ctx)
+        if args.on_conflict == "update":
+            raise KeyboardInterrupt  # the overwrite landed; the process died before recording it
+        return result
+
+
+def test_overwrite_that_landed_before_a_crash_is_completed_on_resume(cfg, app_server):
+    app_server.create(**{**ACME_1057, "amount": "999.00"})
+    w = Worker(cfg, registry=Registry([FindDocuments(), ReadDocument(), ExtractFields(), DiesAfterOverwriting()]))
+    state, _ = drive(w, HAPPY, "1", expect_questions=["choice"])
+    assert state.pending.kind == "approval" and "overwrites" in state.pending.question
+    with pytest.raises(KeyboardInterrupt):
+        w.answer(state.task_id, "approve")
+    state = Worker(cfg).resume(state.task_id)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    [write] = state.writes
+    assert write["outcome"].startswith("updated by an earlier attempt") and write["changed"]
+    assert [r["amount"] for r in app_server.invoices()] == ["4250.00"]
+
+
 # --- which requests start a task --------------------------------------------------------------
 
 @pytest.mark.parametrize("request_, why", [

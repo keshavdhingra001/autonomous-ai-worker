@@ -88,6 +88,17 @@ def test_ambiguous_vendor_is_asked_then_approved(cfg, app_server, records):
     assert status_of(app_server, records["new"]) == "paid"
 
 
+def test_records_sharing_the_latest_date_take_the_newest_record_and_show_it(cfg, app_server):
+    """Unlike documents, records with the same invoice date are not asked about: the newest record
+    counts as the latest, and the approval question names it, so nothing is written unseen."""
+    first = app_server.create(**{**ACME_1057, "invoice_number": "INV-2001"}).json()
+    second = app_server.create(**{**ACME_1057, "invoice_number": "INV-2002"}).json()
+    state, asked = drive(Worker(cfg), LATEST, "deny", expect_questions=["approval"])
+    assert f"record #{second['id']}" in asked[0].question and "invoice INV-2002" in asked[0].question
+    assert state.status == FinalStatus.FAILED
+    assert (status_of(app_server, first), status_of(app_server, second)) == ("unpaid", "unpaid")
+
+
 def test_no_matching_record_fails_cleanly(cfg, app_server):
     state = Worker(cfg).start(LATEST)
     assert state.status == FinalStatus.FAILED and "not_found" in state.reason

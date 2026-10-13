@@ -143,6 +143,9 @@ class TaskState(BaseModel):
     writes: list[dict[str, Any]] = Field(default_factory=list)  # confirmed side effects
     approvals: dict[str, Literal["approved", "denied"]] = Field(default_factory=dict)  # decisions, for the report
     approved_writes: dict[str, str] = Field(default_factory=dict)  # step id -> fingerprint of the approved write
+    # step id -> a write as it was about to be sent (args, fingerprint, the record before); a resume reads the
+    # app to tell whether it landed
+    sent_writes: dict[str, dict[str, Any]] = Field(default_factory=dict)
     answers: list[dict[str, Any]] = Field(default_factory=list)
     pending: PendingInput | None = None
     verification: Verification | None = None

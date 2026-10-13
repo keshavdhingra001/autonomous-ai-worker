@@ -103,6 +103,23 @@ def test_corrupt_latest_document_is_never_skipped_silently(cfg, app_server, answ
     assert [r["invoice_number"] for r in app_server.invoices()] == records
 
 
+def test_invoices_sharing_the_latest_date_are_asked_about(cfg, app_server):
+    for number in ("TC-201", "TC-202"):
+        (cfg.paths.documents_dir / f"tie_co_{number}.txt").write_text(
+            f"From: Tie Co\nInvoice Number: {number}\nInvoice Date: 2026-10-01\nDue Date: 2026-10-31\n"
+            "Total Due: USD 100.00\n", encoding="utf-8")
+    w = Worker(cfg)
+    state = w.start("Process the latest invoice from Tie Co")
+    assert state.status == NEEDS and state.pending.kind == "choice"
+    assert "2 invoices from Tie Co share the latest date 2026-10-01" in state.pending.question
+    assert [o.label for o in state.pending.options] == ["TC-201", "TC-202", "Abort"]
+    assert app_server.invoices() == []  # nothing is written while it asks
+
+    state = w.answer(state.task_id, "TC-202")  # the person's choice is not mistaken for an older invoice
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert [r["invoice_number"] for r in app_server.invoices()] == ["TC-202"]
+
+
 def test_unknown_vendor_fails_and_lists_vendors(cfg, app_server):
     state, _ = drive(Worker(cfg), "Process the latest invoice from Company X", expect_questions=[])
     assert state.status == FinalStatus.FAILED
@@ -227,6 +244,9 @@ def test_crash_after_write_resumes_without_duplicate(cfg, app_server):
     assert len(app_server.invoices()) == 1
     assert events(w, state, "resume_step")[0]["step"] == "s4"
     assert any("interrupted" in n for n in state.notes)
+    # recognised as this task's own write, not reported as "already present"
+    assert [e["verdict"] for e in events(w, state, "write_reconciled")] == ["landed"]
+    assert state.writes[0]["outcome"].startswith("created by an earlier attempt") and state.writes[0]["changed"]
 
 
 def test_unsupported_request_is_refused_honestly(cfg, app_server):

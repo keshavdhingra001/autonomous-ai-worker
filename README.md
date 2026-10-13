@@ -136,12 +136,13 @@ instead of freezing the machine.
 
 Ollama and LM Studio both serve models through the same OpenAI-compatible API the cloud providers
 use, so either one (or both) can do every model job: reading the request, planning, extracting
-fields and the critic check. With no cloud key set, a local model does all of them and nothing
-leaves the machine. With cloud keys set as well, local models do not plan by default (see
-`LLM_PLANNER` above). A weak model cannot cause a wrong write: its replies go through the
-same validation and grounding checks, and a reply that fails them is replaced by the next provider
-or the rule-based fallback. It can only make a task slower, and time spent waiting on models does
-not count against the task's time limit.
+fields and the critic check. With no cloud key set, nothing leaves the machine and a local model
+does all of them, except where a reply cached from an earlier run is reused (see Limitations).
+With cloud keys set as well, local models do not plan by default (see `LLM_PLANNER` above). A weak
+model cannot cause a wrong write: its replies go through the same validation and grounding checks,
+and a reply that fails them is replaced by the next provider or the rule-based fallback. It can
+only make a task slower, and time spent waiting on models does not count against the task's time
+limit.
 
 Two settings matter for any local server:
 
@@ -319,7 +320,12 @@ flowchart LR
 - **Writes are idempotent by construction.** `app_create` looks for the record first, sends an
   `Idempotency-Key` derived from the content, and when the outcome of a write is unknown (timeout,
   5xx) reads back before reporting anything. Retrying is therefore always safe, and a crash right
-  after a write resumes without a duplicate.
+  after a write resumes without a duplicate. Right before a request leaves, the task saves what it
+  is sending and the record as it was. When the outcome is lost (a crash, or a timeout whose
+  read-back failed too), it reads the app before sending or asking anything again: a change that
+  is there now, was not there before, with nothing else about the record changed, completes as this
+  task's own write; one that is not there is sent again under the same approval; if the app cannot
+  be read, the task stops without sending.
 - **Approval is policy, in code.** Amounts at or above 10,000.00, a currency other than USD,
   overwriting a record, and every update to an existing record need a person's approval. The
   question for an update shows the record id, vendor, invoice number, amount, current status and the
@@ -347,6 +353,7 @@ Every row is an end-to-end test against the real company app (`tests/test_scenar
 | Vendor name matches two vendors ("Acme") | asks which one | continues |
 | Vendor not on file | lists the vendors it has | FAILED |
 | Latest document is unreadable (corrupt PDF) | never skips it silently: offers the latest readable one or abort | asks |
+| Two invoices from the vendor share the latest date | asks which one; nothing is written until answered | asks |
 | Invoice has no due date | asks before entering it without one | asks |
 | Subtotal + tax ≠ total | asks; abort writes nothing | asks |
 | Invoice in another currency (any ISO 4217 code, common symbols and names) | keeps it; non-USD needs approval | asks |
@@ -371,7 +378,10 @@ Every row is an end-to-end test against the real company app (`tests/test_scenar
 | Amount at or above the threshold | approval; deny writes nothing | asks |
 | App stores something other than what it echoes | the verifier catches it | FAILED, manual review |
 | Write done but the app becomes unreadable | cannot confirm | PARTIAL |
-| Process killed right after a write | `worker resume` finishes without a duplicate | SUCCESS |
+| Process killed right after a write | `worker resume` reads the app and completes it as this task's write: no second write, no second approval | SUCCESS |
+| Process killed while sending, before the write landed | `worker resume` sends it under the same approval | SUCCESS |
+| Process killed after sending, and the app cannot be read on resume | stops without sending again | FAILED, check the record |
+| Write landed, but its reply and the read-back were both lost | the retry reads the app and credits the earlier attempt | SUCCESS |
 | A tool raises (a bug) | task ends cleanly with the traceback in the trace | FAILED |
 | Step or time budget used up | stops | FAILED (PARTIAL if something was written) |
 | Request is not a supported task | says so | FAILED |
@@ -436,6 +446,18 @@ worker serve [--port 8800] [--no-llm] [--critic]      the same as a web page
 ## Limitations
 
 - No OCR: scanned or image-only PDFs are reported as unreadable.
+- A write whose outcome was lost is credited to the task by reading the record: the change is
+  there, was not there when the request was sent, and nothing else about the record changed. If
+  someone else made the identical change in between, it is credited to this task too (the read-back
+  after a timeout assumes the same). The company app keeps no record of which request made an
+  update that would tell them apart.
+- Two records in the company app from the same vendor with the same invoice date are not asked
+  about (two such documents are): the one entered last counts as the latest. The approval question
+  for the update names the record.
+- Model replies are cached by prompt, not by provider. After a cloud key is removed, a request seen
+  before still gets the cached cloud reply for reading the request and extracting fields (the call
+  log marks it cached; nothing is sent). A cached plan is used only if its provider may still plan.
+  For a run that uses only the local model, clear `.cache/llm` first.
 - Which task a request asks for is read strictly. A phrasing outside the intents' patterns gets a
   question, and a request with any negation ("not", "never", "don't") or a word such as "change",
   "update", "cancel" or "payment" is refused, even when the word is harmless there ("not the old one",

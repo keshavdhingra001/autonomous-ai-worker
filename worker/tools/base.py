@@ -27,6 +27,9 @@ class ToolContext:
     llm: Any | None = None  # per-task LLM session, or None when running without models
     state: TaskState | None = None
     emit: Callable[..., None] = field(default=lambda event, **fields: None)
+    # a write tool calls this right before its request leaves, with the record as it just read it (None: no
+    # record yet); the executor saves it to disk first, so a resume can tell whether the write landed
+    sending: Callable[[dict[str, Any] | None], None] = field(default=lambda before: None)
 
 
 class Tool:
@@ -41,6 +44,12 @@ class Tool:
 
     def run(self, args: Any, ctx: ToolContext) -> ToolResult:
         raise NotImplementedError
+
+    def reconcile(self, args: Any, before: dict[str, Any] | None, ctx: ToolContext) -> ToolResult | None:
+        """For a write that was sent (see ToolContext.sending) but whose outcome was lost: read the app.
+        An ok result when the write landed, an error when that cannot be told, None when it did not land
+        (the step then runs again the normal way)."""
+        return None
 
 
 def user_only_args(model: type[BaseModel]) -> set[str]:

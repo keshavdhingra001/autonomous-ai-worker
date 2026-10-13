@@ -390,6 +390,26 @@ def test_a_plan_cached_from_a_local_model_is_not_reused_once_the_cloud_plans(cfg
     assert state.plan.provider == "groq" and calls == [("groq", "plan")]  # reading and extraction were cached
 
 
+def test_cloud_replies_cached_earlier_are_reused_after_the_key_is_removed(cfg, app_server, monkeypatch):
+    """Replies are cached by prompt: once the cloud key is gone, reading and extraction still come
+    from cached cloud replies (no request is sent, the log says cached), but a cloud plan is not reused."""
+    serve_locally(cfg, monkeypatch, "ollama")
+    provider(cfg, "groq").api_key = SecretStr("k")
+    _, transport = models()
+    assert Worker(cfg, llm=LLMClient(cfg, transport=transport)).start(HAPPY).plan.provider == "groq"
+
+    provider(cfg, "groq").api_key = None  # local only from now on
+    calls, transport = models()
+    state = Worker(cfg, llm=LLMClient(cfg, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert calls == [("ollama", "plan")] and state.plan.provider == "ollama"
+    logs = {f.name: json.loads(f.read_text(encoding="utf-8"))
+            for f in (cfg.paths.runs_dir / state.task_id / "llm").iterdir()}
+    assert sorted(logs) == ["001-understand-groq.json", "002-plan-ollama.json", "003-extract-groq.json"]
+    assert logs["001-understand-groq.json"]["cached"] and logs["003-extract-groq.json"]["cached"]
+    assert state.facts["extractor"] == "llm:groq"
+
+
 def test_the_planning_example_is_a_task_of_the_same_kind(cfg, app_server):
     """A small model copies the example: a mark-paid task once got the invoice-entry example and its
     plans were rejected every time."""
