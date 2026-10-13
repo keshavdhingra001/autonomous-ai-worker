@@ -50,12 +50,45 @@ class _ProviderFailed(Exception):
 
 
 def parse_json(raw: str) -> Any:
-    """The JSON object in a model reply, tolerating code fences and text around it."""
+    """The JSON object in a model reply, tolerating code fences, text around it, and closing brackets
+    left off at the end (small local models often stop one `}` short). The result is validated
+    against a schema afterwards like any other reply."""
     text = _FENCE.sub("", _THINK.sub("", raw).strip())
     start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
+    if start < 0:
         raise ValueError("no JSON object in the reply")
-    return json.loads(text[start: end + 1])
+    try:
+        if end <= start:
+            raise ValueError("no JSON object in the reply")
+        return json.loads(text[start: end + 1])
+    except ValueError:
+        closed = _close_brackets(text[start:])
+        if closed is None:
+            raise
+        return json.loads(closed)
+
+
+def _close_brackets(text: str) -> str | None:
+    """`text` with the brackets still open at its end closed, or None if it is not simply cut short."""
+    stack: list[str] = []
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]" and (not stack or stack.pop() != ("{" if ch == "}" else "[")):
+            return None
+    if in_string or not stack:
+        return None
+    return text.rstrip().rstrip(",") + "".join("}" if c == "{" else "]" for c in reversed(stack))
 
 
 def _retry_after(r: httpx.Response) -> float | None:

@@ -63,6 +63,13 @@ def test_doctor_shows_the_order_providers_are_asked_in(cfg, monkeypatch, capsys)
     assert "no model available" not in out  # once said so when every provider also served the critic
 
 
+def test_doctor_with_one_group_says_only(cfg, monkeypatch, capsys):
+    provider(cfg, "ollama", base_url="http://localhost:11434/v1")
+    monkeypatch.setattr(cli.httpx, "get", fake_get(ids=["qwen2.5:3b"]))
+    cli.cmd_doctor(None, cfg)
+    assert "local only: ollama" in " ".join(capsys.readouterr().out.split())
+
+
 def test_doctor_without_any_model(cfg, monkeypatch, capsys):
     monkeypatch.setattr(cli.httpx, "get", fake_get())
     assert cli.cmd_doctor(None, cfg) == 0

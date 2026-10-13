@@ -302,10 +302,14 @@ def cmd_doctor(args, cfg: Config) -> int:
     if not any(set(p.roles) - {"critic"} for p in enabled):
         rows.append(("llm", "warn", "no model available: rule-based understanding, planning and extraction only"))
     else:
-        flip = "local" if cfg.llm.prefer == "cloud" else "cloud"
-        up = {p.name for p in enabled}
-        order = " → ".join(p.name for p in provider_order(cfg) if p.name in up)
-        rows.append(("llm order", "ok", f"{cfg.llm.prefer} first: {order} (LLM_PREFER={flip} to flip)"))
+        up = [p for p in provider_order(cfg) if p.name in {e.name for e in enabled}]
+        order = " → ".join(p.name for p in up)
+        groups = {p.local for p in up}
+        if len(groups) == 2:
+            flip = "local" if cfg.llm.prefer == "cloud" else "cloud"
+            rows.append(("llm order", "ok", f"{cfg.llm.prefer} first: {order} (LLM_PREFER={flip} to flip)"))
+        else:
+            rows.append(("llm order", "ok", f"{'local' if True in groups else 'cloud'} only: {order}"))
     if cfg.llm.critic_enabled:
         critics = [p.name for p in enabled if "critic" in p.roles]
         rows.append(("critic", "ok" if critics else "warn",

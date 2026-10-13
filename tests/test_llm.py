@@ -85,6 +85,15 @@ def test_parse_json_tolerates_fences_and_chatter():
         parse_json("no json here")
 
 
+def test_parse_json_closes_brackets_a_small_model_left_off():
+    cut = '{\n "steps": [\n  {"id": "s1", "args": {"q": "a } [ \\" b"}},\n  {"id": "s2"}\n ]'  # no final }
+    assert parse_json(cut) == {"steps": [{"id": "s1", "args": {"q": 'a } [ " b'}}, {"id": "s2"}]}
+    assert parse_json('{"a": [1, 2') == {"a": [1, 2]}
+    for broken in ('{"a": "unterminated', '{"a": [1}', '{"a": 1,, }'):
+        with pytest.raises(ValueError):
+            parse_json(broken)
+
+
 def test_reply_is_validated_cached_and_logged(keyed):
     script = Script(gemini=[chat('```json\n{"answer": 42}\n```')])
     s, state = session(keyed, script)
