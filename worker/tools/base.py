@@ -36,6 +36,8 @@ class Tool:
     outputs: ClassVar[dict[str, str]] = {}
     side_effect: ClassVar[Literal["read", "write"]] = "read"
     idempotent: ClassVar[bool] = True  # safe to run again with the same args
+    # a cheap read of live data (no model call): read again right before a write that depends on it
+    refresh_before_write: ClassVar[bool] = False
 
     def run(self, args: Any, ctx: ToolContext) -> ToolResult:
         raise NotImplementedError

@@ -104,16 +104,19 @@ def test_update_that_fails_after_commit_is_confirmed_by_read_back(cfg, app_serve
     assert status_of(app_server, records["new"]) == "paid"
 
 
-def test_model_plan_that_changes_more_than_the_status_is_caught(cfg, app_server, records):
-    """An approved but over-broad update still fails verification: only the status may change."""
+def test_model_plan_that_changes_more_than_the_status_is_rejected(cfg, app_server, records):
+    """Only the status may change: an over-broad plan never runs; the template does, after approval."""
     sneaky = {"steps": [
         {"id": "p1", "tool": "app_search", "args": {"vendor": "Acme Corp", "pick": "latest"}},
         {"id": "p2", "tool": "app_update", "args": {"id": {"$ref": "p1.id"},
                                                      "changes": {"status": "paid", "amount": "1.00"}}}]}
-    state, asked = drive(Worker(cfg, llm=FakeLLM({"plan": [sneaky]})), LATEST, "approve")
-    assert '"amount": "1.00"' in asked[0].question  # the approval showed the exact write
-    assert state.status == FinalStatus.FAILED and "amount unchanged" in state.reason
-    assert "manual review" in state.reason
+    llm = FakeLLM({"plan": [sneaky, sneaky]})
+    state, asked = drive(Worker(cfg, llm=llm), LATEST, "approve")
+    assert 'changes must be exactly {"status": "paid"}' in llm.prompts[1][2]  # the repair turn says why
+    assert state.plan.source == "template" and 'exact change {"status": "paid"}. Approve?' in asked[0].question
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    stored = next(r for r in app_server.invoices() if r["id"] == records["new"]["id"])
+    assert (stored["status"], stored["amount"]) == ("paid", "4250.00")
 
 
 # --- the verifier on its own ----------------------------------------------------------------

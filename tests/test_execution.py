@@ -79,8 +79,10 @@ def test_validate_plan_step_limit():
 
 
 def test_validate_plan_allows_refs_to_prior_steps():
-    prior = [Step(id="s1", tool="extract_fields", status="done")]
-    plan = Plan(steps=[Step(id="r1", tool="app_create", args={"invoice": {"$ref": "s1.fields"}})])
+    prior = [Step(id="s1", tool="find_documents", args={"query": "Acme Corp"}, status="done"),
+             Step(id="s2", tool="read_document", args={"path": {"$ref": "s1.path"}}, status="done"),
+             Step(id="s3", tool="extract_fields", args={"text": {"$ref": "s2.text"}}, status="done")]
+    plan = Plan(steps=[Step(id="r1", tool="app_create", args={"invoice": {"$ref": "s3.fields"}})])
     assert validate_plan(plan, REG, PROCESS, max_steps=12, prior=prior) == []
 
 

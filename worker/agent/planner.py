@@ -2,24 +2,29 @@
 
 A step argument may be a reference to an earlier step's output, `{"$ref": "s1.path"}`, anywhere in
 its arguments (nested values included). Every plan, whoever wrote it, passes `validate_plan` before
-anything runs; a plan the code would reject is never executed. A model-written plan that fails
-validation gets one repair turn with the errors, then the intent's template is used instead.
+anything runs; a plan the code would reject is never executed. Besides tools, arguments and
+references, it checks the intent's rules: which writes the task may make, where their values must
+come from (references to the right earlier steps, never written-out values), and that the plan
+selects what the request asked for. A model-written plan that fails validation gets one repair turn
+with the errors, then the intent's template is used instead.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Sequence
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from worker.agent.intents import IntentDef
 from worker.config import Config
 from worker.llm.client import LLMUnavailable
 from worker.llm.prompts import PlanReply, plan_prompt, plan_repair_prompt, replan_prompt
 from worker.schemas import Plan, Step, TaskSpec, TaskState
 from worker.tools.base import Registry, user_only_args
+
+if TYPE_CHECKING:  # intents.py uses the reference helpers below
+    from worker.agent.intents import IntentDef
 
 REF = "$ref"
 _REF_FORMAT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_.]+")
@@ -37,6 +42,14 @@ class PlanError(Exception):
 
 def _is_ref(value: Any) -> bool:
     return isinstance(value, dict) and len(value) == 1 and isinstance(value.get(REF), str)
+
+
+def ref_target(value: Any) -> tuple[str, str] | None:
+    """(step id, output path) when `value` is exactly one reference, else None."""
+    if not _is_ref(value):
+        return None
+    step_id, _, path = value[REF].partition(".")
+    return step_id, path
 
 
 def iter_refs(value: Any) -> Iterator[str]:
@@ -74,11 +87,12 @@ def resolve_refs(value: Any, steps_by_id: dict[str, Step]) -> Any:
 
 
 def validate_plan(plan: Plan, registry: Registry, intent: IntentDef, max_steps: int,
-                  prior: Sequence[Step] = ()) -> list[str]:
+                  prior: Sequence[Step] = (), spec: TaskSpec | None = None) -> list[str]:
     """Every reason the plan cannot run, or [] when it is valid.
 
     `prior` are steps that already ran (when replanning): new steps may reference them, must not
-    reuse their ids, and they count towards the intent's required tools.
+    reuse their ids, and they count towards the intent's required tools and its write rules. With
+    `spec`, new steps must also select what the request asked for.
     """
     errors: list[str] = []
     if not plan.steps:
@@ -126,6 +140,25 @@ def validate_plan(plan: Plan, registry: Registry, intent: IntentDef, max_steps: 
     for tool_name in intent.required_tools:
         if tool_name not in used:
             errors.append(f"the plan never calls {tool_name}, which this task requires")
+    errors += _write_rules([*prior, *plan.steps], registry, intent)
+    if spec is not None:
+        for step in plan.steps:
+            errors += [f"step {step.id}: {e}" for e in intent.selects(step, spec)]
+    return errors
+
+
+def _write_rules(steps: Sequence[Step], registry: Registry, intent: IntentDef) -> list[str]:
+    """Every write is one the task makes, and its values come from the steps its rule names."""
+    errors: list[str] = []
+    earlier: dict[str, Step] = {}
+    for step in steps:
+        if step.tool in registry and registry.get(step.tool).side_effect == "write":
+            rule = intent.writes.get(step.tool)
+            if rule is None:
+                errors.append(f"step {step.id}: a {intent.name} task never writes with {step.tool}")
+            else:
+                errors += [f"step {step.id}: {e}" for e in rule.plan(step, earlier)]
+        earlier[step.id] = step
     return errors
 
 
@@ -146,7 +179,7 @@ def _check_ref(where: str, target: str, earlier: dict[str, str], registry: Regis
 
 def template_plan(spec: TaskSpec, intent: IntentDef, registry: Registry, cfg: Config) -> Plan:
     plan = Plan(steps=intent.template(spec), source="template")
-    errors = validate_plan(plan, registry, intent, cfg.budgets.max_steps)
+    errors = validate_plan(plan, registry, intent, cfg.budgets.max_steps, spec=spec)
     if errors:
         raise PlanError(errors)
     return plan
@@ -180,7 +213,7 @@ def llm_plan(spec: TaskSpec, intent: IntentDef, registry: Registry, cfg: Config,
     system, user = plan_prompt(spec, registry.catalog(), intent.required_tools, max_steps,
                                intent.example, intent.template(intent.example))
     steps, provider = _ask_valid_plan(
-        session, system, user, lambda st: validate_plan(Plan(steps=st), registry, intent, max_steps))
+        session, system, user, lambda st: validate_plan(Plan(steps=st), registry, intent, max_steps, spec=spec))
     return Plan(steps=steps, source="llm", provider=provider)
 
 
@@ -203,4 +236,4 @@ def replan(state: TaskState, failed: Step, error: str, intent: IntentDef, regist
     done = [s for s in ran if s.status == "done"]
     system, user = replan_prompt(state.spec, registry.catalog(), cfg.budgets.max_steps, done, failed, error)
     return _ask_valid_plan(session, system, user, lambda st: validate_plan(
-        Plan(steps=st), registry, intent, cfg.budgets.max_steps, prior=ran))
+        Plan(steps=st), registry, intent, cfg.budgets.max_steps, prior=ran, spec=state.spec))

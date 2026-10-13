@@ -68,16 +68,35 @@ def _source_checks(facts: dict[str, Any], cfg: Config) -> list[Check]:
             for key, snippet in facts.get("evidence", {}).items()]
 
 
-def _latest_check(selection: dict[str, Any], cfg: Config) -> list[Check]:
-    if selection.get("how") != "latest by invoice date":
+def _requested_checks(spec: TaskSpec | None, vendor: str | None, number: str | None) -> list[Check]:
+    """The invoice is from the vendor the request names, and is the invoice number it names, if any."""
+    if spec is None or not spec.vendor:
         return []
+    checks = [Check(name="from the requested vendor", passed=norm_vendor(spec.vendor) in norm_vendor(vendor or ""),
+                    expected=spec.vendor, actual=vendor)]
+    if spec.invoice_number:
+        checks.append(Check(name="the requested invoice number",
+                            passed=norm_invoice_number(number or "") == norm_invoice_number(spec.invoice_number),
+                            expected=spec.invoice_number, actual=number))
+    return checks
+
+
+def _selection_checks(spec: TaskSpec | None, source_path: str | None, cfg: Config) -> list[Check]:
+    """The source document is the one the request meant, read again from disk: the requested vendor,
+    and the requested invoice number or else the latest invoice from that vendor."""
     docs, _ = scan_documents(cfg)
-    vendor = norm_vendor(selection.get("vendor") or "")
+    source = next((d for d in docs if d.path == source_path), None)
+    if source is None:  # _source_checks reports a document that cannot be read again
+        return []
+    checks = _requested_checks(spec, source.vendor, source.invoice_number)
+    if spec is not None and spec.invoice_number:
+        return checks
+    vendor = norm_vendor(source.vendor or "")
     newer = [d for d in docs if d.vendor and norm_vendor(d.vendor) == vendor and d.invoice_date
-             and d.invoice_date > (selection.get("invoice_date") or "")]
-    return [Check(name="no newer readable invoice from this vendor", passed=not newer,
-                  expected=f"{selection.get('invoice_number')} ({selection.get('invoice_date')}) is the latest",
-                  actual=", ".join(f"{d.invoice_number} ({d.invoice_date})" for d in newer) or "none newer")]
+             and d.invoice_date > (source.invoice_date or "")]
+    return checks + [Check(name="no newer readable invoice from this vendor", passed=not newer,
+                           expected=f"{source.invoice_number} ({source.invoice_date}) is the latest",
+                           actual=", ".join(f"{d.invoice_number} ({d.invoice_date})" for d in newer) or "none newer")]
 
 
 def verify_invoice_entry(state: TaskState, cfg: Config) -> Verification:
@@ -85,7 +104,7 @@ def verify_invoice_entry(state: TaskState, cfg: Config) -> Verification:
     inv = facts.get("invoice")
     if not inv:
         return _verdict([Check(name="invoice extracted", passed=False, note="no extracted invoice")], missing=True)
-    checks = _source_checks(facts, cfg) + _latest_check(facts.get("selection") or {}, cfg)
+    checks = _source_checks(facts, cfg) + _selection_checks(state.spec, facts.get("source_path"), cfg)
 
     # Query by vendor only and match the number here, so case variants count as duplicates.
     code, body = read_app(cfg, "/api/invoices", {"vendor": inv["vendor"]})
@@ -107,20 +126,20 @@ def verify_invoice_entry(state: TaskState, cfg: Config) -> Verification:
 
 def _target_checks(spec: TaskSpec | None, target: dict[str, Any], cfg: Config) -> tuple[list[Check], bool]:
     """Was the selected record the one the request meant? Returns (checks, app readable)."""
+    checks = _requested_checks(spec, target["vendor"], target["invoice_number"])
     if spec and spec.invoice_number:
-        return [Check(name="selected the requested invoice number",
-                      passed=norm_invoice_number(target["invoice_number"]) == norm_invoice_number(spec.invoice_number),
-                      expected=spec.invoice_number, actual=target["invoice_number"])], True
+        return checks, True
     code, body = read_app(cfg, "/api/invoices", {"vendor": target["vendor"]})
     if code is None or body is None:
-        return [_unreadable(code, body)], False
+        return [*checks, _unreadable(code, body)], False
     key = (target["invoice_date"], target["id"])  # the app's own order: newest invoice date, then newest id
     newer = [r for r in body["invoices"] if norm_vendor(r["vendor"]) == norm_vendor(target["vendor"])
              and (r["invoice_date"], r["id"]) > key]
-    return [Check(name="no newer record from this vendor in the app", passed=not newer,
-                  expected=f"#{target['id']} {target['invoice_number']} ({target['invoice_date']}) is the latest",
-                  actual=", ".join(f"#{r['id']} {r['invoice_number']} ({r['invoice_date']})" for r in newer)
-                  or "none newer")], True
+    latest = Check(name="no newer record from this vendor in the app", passed=not newer,
+                   expected=f"#{target['id']} {target['invoice_number']} ({target['invoice_date']}) is the latest",
+                   actual=", ".join(f"#{r['id']} {r['invoice_number']} ({r['invoice_date']})" for r in newer)
+                   or "none newer")
+    return [*checks, latest], True
 
 
 def verify_mark_paid(state: TaskState, cfg: Config) -> Verification:

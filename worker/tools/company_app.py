@@ -111,6 +111,7 @@ class AppSearch(Tool):
     name = "app_search"
     description = "Search invoices stored in the company application. pick='latest' returns the newest match."
     outputs = {"invoices": "matching records", "id": "record id (pick=latest)", "record": "the record (pick=latest)"}
+    refresh_before_write = True
 
     class Args(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -146,6 +147,7 @@ class AppGet(Tool):
     name = "app_get"
     description = "Read one invoice record from the company application by id."
     outputs = {"record": "the stored record"}
+    refresh_before_write = True
 
     class Args(BaseModel):
         model_config = ConfigDict(extra="forbid")

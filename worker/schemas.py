@@ -33,6 +33,8 @@ class TaskSpec(BaseModel):
     invoice_number: str | None = None
     missing: list[str] = Field(default_factory=list)
     source: Literal["llm", "rules"] = "rules"
+    candidates: list[str] = Field(default_factory=list)  # intent "unsupported": the tasks to ask the user about
+    refusal: str = ""  # intent "unsupported": why the request is refused (negated, destructive, ...)
 
 
 class ToolError(BaseModel):
@@ -120,6 +122,7 @@ class PendingInput(BaseModel):
     step_id: str | None = None
     field: str | None = None  # kind=field: TaskSpec attribute the answer fills
     options: list[Option] = Field(default_factory=list)
+    fingerprint: str | None = None  # kind=approval: the exact write shown (worker.safety.policy.fingerprint)
 
 
 Phase = Literal["understand", "plan", "execute", "verify", "done"]
@@ -138,7 +141,8 @@ class TaskState(BaseModel):
     plan: Plan | None = None
     facts: dict[str, Any] = Field(default_factory=dict)
     writes: list[dict[str, Any]] = Field(default_factory=list)  # confirmed side effects
-    approvals: dict[str, Literal["approved", "denied"]] = Field(default_factory=dict)
+    approvals: dict[str, Literal["approved", "denied"]] = Field(default_factory=dict)  # decisions, for the report
+    approved_writes: dict[str, str] = Field(default_factory=dict)  # step id -> fingerprint of the approved write
     answers: list[dict[str, Any]] = Field(default_factory=list)
     pending: PendingInput | None = None
     verification: Verification | None = None

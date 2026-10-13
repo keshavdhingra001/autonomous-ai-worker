@@ -268,13 +268,13 @@ flowchart LR
 | Part | Where | What it does |
 |---|---|---|
 | Contracts | `worker/schemas.py` | `TaskSpec`, `Plan`/`Step`, `ToolResult`, `Verification`, `TaskState`: the only things components exchange |
-| Intents | `worker/agent/intents.py` | everything task-specific: required parameters and tools, template plan, verifier, description |
-| Understanding | `worker/agent/understand.py` | model reading with a grounding check, rule-based reader as fallback; missing parameters computed in code |
-| Planner | `worker/agent/planner.py` | `$ref` wiring between steps, `validate_plan` (tools, arguments, types, references, required tools, user-only arguments), templates, replanning |
-| Executor | `worker/agent/executor.py` | the loop; state saved after every transition; retries with backoff; approval gate; time and step budgets; resume after a crash |
+| Intents | `worker/agent/intents.py` | everything task-specific: the phrasings that state it, required parameters and tools, the writes it may make and where their values must come from, template plan, verifier, description |
+| Understanding | `worker/agent/understand.py` | which task, decided in code from what the request states; model reading with a grounding check, rule-based reader as fallback; missing parameters computed in code |
+| Planner | `worker/agent/planner.py` | `$ref` wiring between steps, `validate_plan` (tools, arguments, types, references, required tools, user-only arguments, the task's write rules, selecting what was asked), templates, replanning |
+| Executor | `worker/agent/executor.py` | the loop; state saved after every transition; retries with backoff; write checks right before each write; approval gate; time and step budgets; resume after a crash |
 | Tools | `worker/tools/` | `find_documents`, `read_document`, `extract_fields`, `app_search`, `app_get`, `app_create`, `app_update`, each with a typed argument model |
 | Verifier | `worker/agent/verifier.py` | trusts no tool output: its own HTTP client, re-reads the source document, compares stored records with what was meant |
-| Policy | `worker/safety/policy.py` | which writes need human approval |
+| Policy | `worker/safety/policy.py` | which writes need human approval, and what an approval covers |
 | Model layer | `worker/llm/` | one client for every OpenAI-compatible API, cloud or local: fallback chain, retries, resting rate-limited providers, budgets, disk cache, call log, JSON schema validation |
 | Web page | `worker/web/` | `worker serve`: a thin FastAPI layer over the same `Worker` and run store as the CLI; tasks run in background threads; localhost only |
 | Company app | `company_app/` | FastAPI + SQLite accounts-payable service with an HTML view and fault injection; imports nothing from `worker` |
@@ -284,23 +284,48 @@ flowchart LR
 - **Models advise, code decides.** Model replies must validate against a pydantic schema. Values
   a model reports (vendor, invoice number, field snippets) must appear verbatim in the request or
   document, or they are dropped. A model can never set the arguments reserved for a person's answer
-  (`accept_issues`, `accept_unreadable`, `on_conflict`); plans that try are rejected.
+  (`accept_issues`, `accept_unreadable`, `on_conflict`, `currency`); plans that try are rejected.
+- **Only plainly stated tasks run.** Which task a request asks for is decided in code from what it
+  states. A negated request ("don't mark it paid") or one asking for something the worker never does
+  (delete, void, refund, pay, unmark, change) is refused with nothing written. A request that names
+  an invoice but states no task, or states two, gets a question. A model's reading of the task is used
+  only when it is the one task the request states; otherwise the user is asked.
 - **Two extractors, merged per field.** The rule-based extractor always runs; with a model
   available both run, and a disagreement on any field becomes a question rather than a guess. An
   optional critic (a second model, preferably from another provider) checks the total, due date and
   invoice number; it can only add doubt, never remove it. Enable it with `CRITIC_ENABLED=1`.
-- **Validated plans, template fallback.** A model plan gets one repair turn with the validation
-  errors, then the intent's template plan is used. A plan whose arguments turn out wrong at run time
-  (bad reference, invalid input) is replanned at most `max_replans` times; template plans never are.
+- **Validated plans, template fallback.** Besides tools and arguments, each task has rules on where
+  the values it writes come from. The invoice to enter must be a reference to an `extract_fields`
+  output whose text is a `read_document` output whose path is a `find_documents` output: never an
+  invoice, text or path written out in the plan. The record to mark paid must be a reference to the
+  record an `app_search` selected (never a written-out id), and the change must be exactly
+  `{"status": "paid"}`. A task may only use its own write tool, and its search must be for the
+  requested vendor and invoice number, or the latest invoice. Replans follow the same rules. A model
+  plan gets one repair turn with the validation errors, then the intent's template plan is used. A
+  plan whose arguments turn out wrong at run time (bad reference, invalid input) is replanned at most
+  `max_replans` times; template plans never are.
   Which model may plan depends on the setup (`LLM_PLANNER`): a slow local model plans only when it
   is the only model there is, so an offline setup keeps its whole workflow.
+- **Every write is checked again right before it runs.** With the references resolved, the invoice
+  must equal the fields of a finished `extract_fields` step of this task, computed again from
+  snippets that are all in the text of a document this task found and read; that document must be
+  from the requested vendor and be the requested invoice, or else the latest one. An update must
+  target the record this task's search selected, from the requested vendor (and the requested
+  invoice, or else a search for the latest), and change only the status to paid. Otherwise the write
+  is refused and nothing is written, even when a plan got past validation or a step returned
+  tampered values. Just before a write, the
+  company-app records it depends on are read again: if they changed while the task waited (a newer
+  invoice, a changed record), the search runs again and the write follows the current record.
 - **Writes are idempotent by construction.** `app_create` looks for the record first, sends an
   `Idempotency-Key` derived from the content, and when the outcome of a write is unknown (timeout,
   5xx) reads back before reporting anything. Retrying is therefore always safe, and a crash right
   after a write resumes without a duplicate.
 - **Approval is policy, in code.** Amounts at or above 10,000.00, a currency other than USD,
-  overwriting a record, and every update to an existing record need a person's approval. An approval
-  covers the exact write that was shown; if an answer changes that write, it is asked again.
+  overwriting a record, and every update to an existing record need a person's approval. The
+  question for an update shows the record id, vendor, invoice number, amount, current status and the
+  exact change. An approval covers one exact write: the tool, its resolved arguments and the record
+  the question showed. If anything differs when the write is about to run (an answer changed it, a
+  newer invoice or a changed record after a wait or a crash, a replanned step), it is asked again.
 - **Independent verification decides the status.** `SUCCESS` means the verifier confirmed the
   outcome in the company app (and, for entered invoices, that every extracted value is still in the
   source document and no newer invoice was skipped). A write that cannot be confirmed is `PARTIAL`;
@@ -314,7 +339,7 @@ flowchart LR
 ## Failure matrix
 
 Every row is an end-to-end test against the real company app (`tests/test_scenarios.py`,
-`tests/test_llm.py`, `tests/test_mark_paid.py`, `tests/test_execution.py`).
+`tests/test_llm.py`, `tests/test_mark_paid.py`, `tests/test_execution.py`, `tests/test_safety.py`).
 
 | Situation | What the worker does | Result |
 |---|---|---|
@@ -333,6 +358,8 @@ Every row is an end-to-end test against the real company app (`tests/test_scenar
 | Model value not in the document | uses the rule-based value, with a note | continues |
 | Critic doubts a value | asks | asks |
 | Model plan invalid | one repair turn, then the template plan | continues |
+| Model plan writes a made-up invoice or record id, changes more than the status, skips finding or reading the document, or picks another vendor or invoice | rejected like any invalid plan: one repair turn, then the template plan | continues |
+| A write whose values did not come from this task's document or search, or for another vendor or an older invoice than asked (validation bypassed, tampered extraction) | refused right before the write | FAILED, nothing written |
 | Plan argument wrong at run time | replans the remaining steps (bounded) | continues / FAILED |
 | No model reachable (or no keys) | rule-based reader, template plan, rule-based extractor | continues |
 | Company app returns 503 | retries with backoff | SUCCESS |
@@ -348,23 +375,28 @@ Every row is an end-to-end test against the real company app (`tests/test_scenar
 | A tool raises (a bug) | task ends cleanly with the traceback in the trace | FAILED |
 | Step or time budget used up | stops | FAILED (PARTIAL if something was written) |
 | Request is not a supported task | says so | FAILED |
+| Request is negated, or asks to delete, void, refund, pay, unmark or change an invoice | refuses | FAILED, nothing written |
+| Request names an invoice but states no task, or two; or a model reads it as a task it does not state | asks which task | asks |
 | Mark paid: approved / denied / already paid | update / nothing changes / "no change needed" | SUCCESS / FAILED / SUCCESS |
-| Mark paid: model plan also changes the amount | approval shows the exact change; the verifier fails it | FAILED, manual review |
+| Mark paid: a newer invoice or a changed record while the approval waits, or before a resume | searches again, asks again for the current record | asks |
 
 ## Adding a task type
 
 The second task, "Mark the latest Acme Corp invoice as paid", was added without touching the
 executor, planner, tools or policy. Files changed:
 
-- `worker/agent/intents.py`: the `mark_invoice_paid` intent (required parameter `vendor`, required
-  tool `app_update`, template `app_search pick=latest → app_update {status: paid}`, description, and
-  an example request, whose template plan is the worked example a model plans from).
+- `worker/agent/intents.py`: the `mark_invoice_paid` intent (the phrasing that states it, "mark … paid";
+  required parameter `vendor`; required tool `app_update`; its write rule: `app_update` only, the id
+  from the record its search selected, the change exactly `{status: paid}`, checked on the plan and
+  again right before the write; its search must be for the requested vendor; template
+  `app_search pick=latest → app_update {status: paid}`; description; and an example request, whose
+  template plan is the worked example a model plans from).
 - `worker/agent/verifier.py`: `verify_mark_paid` (the record is the requested or the latest one, it
   is the one that was updated, its status is `paid`, every other field is unchanged).
 - `tests/test_mark_paid.py` and a live test in `tests/test_live.py`.
 
-The rule-based reader already recognised "mark … paid", and the model reader picks up new intents
-from their descriptions.
+The model reader picks up new intents from their descriptions; its reading is used when the request
+states the task in one of the intent's phrasings.
 
 ## Models, APIs and frameworks
 
@@ -404,6 +436,10 @@ worker serve [--port 8800] [--no-llm] [--critic]      the same as a web page
 ## Limitations
 
 - No OCR: scanned or image-only PDFs are reported as unreadable.
+- Which task a request asks for is read strictly. A phrasing outside the intents' patterns gets a
+  question, and a request with any negation ("not", "never", "don't") or a word such as "change",
+  "update", "cancel" or "payment" is refused, even when the word is harmless there ("not the old one",
+  a vendor named "Change Ltd"). Rephrase it plainly.
 - Single user. The web page runs each task in one thread at a time, but nothing stops the CLI from
   answering or resuming the same task at the same moment; use one or the other for a given task.
 - The rule-based extractor is tuned to common invoice layouts (labelled fields, a "Total" line).

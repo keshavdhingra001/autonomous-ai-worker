@@ -4,6 +4,10 @@ Code decides everything that matters here: which step runs next, whether an erro
 when to stop and ask, and what the final status is. The loop is resumable at any point because
 the full TaskState is on disk; a step left "running" by a crash is re-run only if its tool is
 idempotent.
+
+Right before any write: the company-app records it depends on are read again, its resolved values
+must pass the intent's write rule (or nothing is written, whatever the plan said), and an approval
+counts only for the exact write it was given for.
 """
 
 from __future__ import annotations
@@ -17,14 +21,14 @@ from dataclasses import dataclass
 import httpx
 from pydantic import ValidationError
 
-from worker.agent.intents import INTENTS
-from worker.agent.planner import PlanError, RefError, make_plan, replan, resolve_refs
+from worker.agent.intents import INTENTS, check_write
+from worker.agent.planner import PlanError, RefError, iter_refs, make_plan, replan, resolve_refs
 from worker.agent.report import summarize, write_report
 from worker.agent.state import MAX_ITEMS, RunStore, Trace, now_iso
 from worker.agent.understand import QUESTIONS, missing_params, understand
 from worker.config import Config
 from worker.llm.client import LLMUnavailable
-from worker.safety.policy import approval_reason
+from worker.safety.policy import approval_reason, fingerprint
 from worker.schemas import Check, FinalStatus, Option, PendingInput, Step, TaskState, ToolResult
 from worker.tools.base import Registry, Tool, ToolContext, default_registry
 
@@ -144,18 +148,23 @@ class Worker:
         if pending.kind == "approval":
             approved = option.label == APPROVE
             state.approvals[pending.step_id] = "approved" if approved else "denied"
-            trace.emit("approval", step=pending.step_id, decision=state.approvals[pending.step_id])
+            trace.emit("approval", step=pending.step_id, decision=state.approvals[pending.step_id],
+                       fingerprint=pending.fingerprint)
             if not approved:
                 self._stop(state, trace, "approval denied; no changes made by that step")
                 return self._close(state)
+            # it covers the exact write it was given for: anything different is asked again
+            state.approved_writes[pending.step_id] = pending.fingerprint or ""
         elif option is not None:
             if option.label == ABORT:
                 self._stop(state, trace, "aborted by the user")
                 return self._close(state)
-            step = self._step(state, pending.step_id)
-            step.args = {**step.args, **option.args}
-            step.status = "pending"
-            state.approvals.pop(step.id, None)  # an approval covers the exact write it was given for
+            if pending.step_id is None:  # which task the request means
+                state.spec.intent, state.spec.candidates = option.args["intent"], []
+            else:
+                step = self._step(state, pending.step_id)
+                step.args = {**step.args, **option.args}
+                step.status = "pending"
         return self._advance(state)
 
     # --- loop -----------------------------------------------------------------------------
@@ -232,9 +241,16 @@ class Worker:
             run.trace.emit("understood", **state.spec.model_dump(exclude={"raw_request"}))
         spec = state.spec
         if spec.intent not in INTENTS:
+            if spec.candidates:
+                return self._ask(state, run.trace, PendingInput(
+                    kind="choice", question="Which task do you mean? The request does not plainly state one task "
+                                            "I can do.",
+                    options=[*(Option(label=INTENTS[c].description[:1].upper() + INTENTS[c].description[1:],
+                                      args={"intent": c}) for c in spec.candidates), Option(label=ABORT)]))
             supported = "; ".join(d.description for d in INTENTS.values())
+            why = f": {spec.refusal}. Nothing was changed" if spec.refusal else ""
             return self._finish(state, run.trace, FinalStatus.FAILED,
-                                f"this request is not a task I can do. Supported: {supported}")
+                                f"this request is not a task I can do{why}. Supported: {supported}")
         spec.missing = missing_params(spec)
         if spec.missing:
             name = spec.missing[0]
@@ -286,12 +302,22 @@ class Worker:
                 return self._stop(state, trace, f"step {step.id} ({step.tool}) has unusable arguments: "
                                                 f"{bad.error.message}")
 
-            if tool.side_effect == "write" and state.approvals.get(step.id) != "approved":
-                reason = approval_reason(tool.name, args.model_dump(mode="json"), self.cfg)
-                if reason:
+            if tool.side_effect == "write":
+                if self._refresh_reads(run, step):
+                    continue  # a record it depends on changed: that read runs again first
+                values = args.model_dump(mode="json")
+                problem, shown = check_write(INTENTS[state.spec.intent], state, tool.name, values, self.cfg)
+                if problem:
+                    step.status, step.result = "failed", ToolResult.fail("refused", problem)
+                    trace.emit("write_refused", step=step.id, tool=step.tool, reason=problem)
+                    return self._stop(state, trace, f"step {step.id} ({step.tool}) refused, nothing written by it: "
+                                                    f"{problem}")
+                exact = fingerprint(tool.name, values, shown)
+                reason = approval_reason(tool.name, values, self.cfg, shown)
+                if reason and state.approved_writes.get(step.id) != exact:
                     step.status = "pending"
                     return self._ask(state, trace, PendingInput(
-                        kind="approval", step_id=step.id,
+                        kind="approval", step_id=step.id, fingerprint=exact,
                         question=f"Step {step.id} ({step.purpose or step.tool}) needs approval: {reason}. Approve?",
                         options=[Option(label=APPROVE), Option(label=DENY)]))
 
@@ -323,6 +349,50 @@ class Worker:
                 continue
             return self._stop(state, trace, f"step {step.id} ({step.tool}) failed: "
                                             f"{result.error.type}: {result.error.message}")
+
+    def _refresh_reads(self, run: _Run, write: Step) -> bool:
+        """Read the company app again right before a write: the task may have waited a long time for an
+        answer, and the record or the latest invoice may have changed since.
+
+        Every finished step the write depends on whose tool is a cheap read of live data runs once more.
+        If one now returns something else, it and the reads built on it are reset to run again, so the
+        write, its checks and its approval follow the current records. Returns whether anything was reset.
+        """
+        steps = run.state.plan.steps
+        by_id = {s.id: s for s in steps}
+        deps: dict[str, Step] = {}
+        todo = [write]
+        while todo:
+            for target in iter_refs(todo.pop().args):
+                src = by_id.get(target.partition(".")[0])
+                if src is not None and src.status == "done" and src.id not in deps:
+                    deps[src.id] = src
+                    todo.append(src)
+        stale = set()
+        for src in deps.values():
+            tool = self.registry.get(src.tool)
+            if not tool.refresh_before_write:
+                continue
+            try:
+                fresh = tool.run(tool.Args.model_validate(resolve_refs(src.args, by_id)), run.ctx)
+            except Exception:  # whatever went wrong, the step runs again the normal way and reports it
+                fresh = None
+            changed = fresh is None or fresh.status != "ok" or fresh.data != src.result.data
+            run.trace.emit("recheck", step=src.id, before=write.id, changed=changed)
+            if changed:
+                stale.add(src.id)
+        if not stale:
+            return False
+        for s in steps:  # plan order: a step only depends on earlier ones
+            if s.id in deps and self.registry.get(s.tool).side_effect == "read" and (
+                    s.id in stale or any(t.partition(".")[0] in stale for t in iter_refs(s.args))):
+                stale.add(s.id)
+                s.status, s.result = "pending", None
+        if write.status == "running":
+            write.status = "pending"
+        run.state.notes.append(f"records read for step {write.id} changed before it ran; read them again: "
+                               f"{', '.join(sorted(stale))}")
+        return True
 
     def _replan(self, run: _Run, failed: Step) -> bool:
         """Replace the rest of a model-written plan after `failed`. Template plans are never replanned."""

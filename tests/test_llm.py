@@ -485,32 +485,33 @@ def test_invalid_model_plan_gets_a_repair_then_the_template(cfg, app_server):
     assert any("model plan not used" in n for n in state.notes)
 
 
-def _wrong_path_plan(prefix, after=None):
-    """Valid by schema, wrong at runtime: reads the vendor name as if it were a file path."""
+def _bad_lookup_plan(prefix, after=None):
+    """Passes every plan rule, wrong at runtime: looks a record up by its invoice number as if it were an id."""
     src = after or f"{prefix}0"
     steps = [] if after else [(f"{prefix}0", "find_documents", {"query": "Acme Corp"})]
-    return plan(*steps, (f"{prefix}1", "read_document", {"path": ref(f"{src}.vendor")}),
-                (f"{prefix}2", "extract_fields", {"text": ref(f"{prefix}1.text")}),
-                (f"{prefix}3", "app_create", {"invoice": ref(f"{prefix}2.fields")}))
+    return plan(*steps, (f"{prefix}1", "app_get", {"id": ref(f"{src}.invoice_number")}),
+                (f"{prefix}2", "read_document", {"path": ref(f"{src}.path")}),
+                (f"{prefix}3", "extract_fields", {"text": ref(f"{prefix}2.text")}),
+                (f"{prefix}4", "app_create", {"invoice": ref(f"{prefix}3.fields")}))
 
 
 def test_runtime_argument_error_triggers_a_replan(cfg, app_server):
     fixed = plan(("r1", "read_document", {"path": ref("p0.path")}), ("r2", "extract_fields", {"text": ref("r1.text")}),
                  ("r3", "app_create", {"invoice": ref("r2.fields")}))
-    llm = FakeLLM({"plan": [_wrong_path_plan("p"), fixed]})
+    llm = FakeLLM({"plan": [_bad_lookup_plan("p"), fixed]})
     state = Worker(cfg, llm=llm).start(HAPPY)
     assert state.status == FinalStatus.SUCCESS, state.reason
     assert state.usage["replans"] == 1
     assert [(s.id, s.status) for s in state.plan.steps] == [
         ("p0", "done"), ("p1", "failed"), ("r1", "done"), ("r2", "done"), ("r3", "done")]
-    assert "no such document" in llm.prompts[1][2]
+    assert "valid integer" in llm.prompts[1][2]
 
 
 def test_replans_are_bounded(cfg, app_server):
-    llm = FakeLLM({"plan": [_wrong_path_plan("p"), _wrong_path_plan("q", after="p0"),
-                            _wrong_path_plan("r", after="p0")]})
+    llm = FakeLLM({"plan": [_bad_lookup_plan("p"), _bad_lookup_plan("q", after="p0"),
+                            _bad_lookup_plan("r", after="p0")]})
     state = Worker(cfg, llm=llm).start(HAPPY)
-    assert state.status == FinalStatus.FAILED and "invalid_input" in state.reason
+    assert state.status == FinalStatus.FAILED and "unusable arguments" in state.reason
     assert state.usage["replans"] == cfg.budgets.max_replans
     assert app_server.invoices() == []
 
