@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,18 @@ MAX_STR, MAX_ITEMS = 300, 25
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _patiently(action: Callable[[], Any], tries: int = 20) -> Any:
+    """On Windows a file another process (e.g. the web page's poll) has open cannot be replaced, and a
+    file being replaced cannot be opened: both raise PermissionError for a moment. Retry briefly."""
+    for attempt in range(tries):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(0.025)
 
 
 def compact(value: Any) -> Any:
@@ -89,11 +102,12 @@ class RunStore:
         path = self.dir(state.task_id) / "state.json"
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(state.model_dump_json(indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _patiently(lambda: os.replace(tmp, path))
 
     def load(self, task_id: str) -> TaskState:
         tid = self.resolve(task_id)
-        return TaskState.model_validate_json((self.runs_dir / tid / "state.json").read_text(encoding="utf-8"))
+        path = self.runs_dir / tid / "state.json"
+        return TaskState.model_validate_json(_patiently(lambda: path.read_text(encoding="utf-8")))
 
     def recent(self, n: int = 10) -> list[TaskState]:
         ids = sorted((p.name for p in self.runs_dir.iterdir() if (p / "state.json").exists()), reverse=True)

@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Worker</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #dfe3ea;
+    --accent: #2f5bd3; --accent-text: #ffffff; --ok: #1d7a46; --bad: #b42318; --warn: #a15c07;
+    --ask: #2f5bd3; --code: #f0f2f5; --shadow: 0 1px 2px rgba(16, 24, 40, .06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --panel: #1a1f27; --text: #e6e9ef; --muted: #9aa3b2; --line: #2b323d;
+      --accent: #6e93ff; --accent-text: #0d1220; --ok: #4cc27d; --bad: #ff7b72; --warn: #e3a64a;
+      --ask: #7ea0ff; --code: #222833; --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 12px 20px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 17px; margin: 0; }
+  header .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px; font-size: 12.5px; }
+  a { color: var(--accent); }
+  .layout { display: grid; grid-template-columns: minmax(280px, 360px) 1fr; gap: 16px; padding: 16px 20px;
+            max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 820px) {
+    .layout { grid-template-columns: 1fr; padding: 12px 16px; }
+    body.has-task main { order: -1; }   /* on a phone the selected task comes first */
+    .tasks { max-height: 45vh; overflow-y: auto; }
+  }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px;
+           box-shadow: var(--shadow); min-width: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  textarea, input[type=text] { width: 100%; font: inherit; color: inherit; background: var(--bg);
+           border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  textarea { min-height: 76px; resize: vertical; }
+  button { font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
+           color: inherit; padding: 6px 14px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+  button.danger { color: var(--bad); border-color: var(--bad); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+  .row.end { justify-content: flex-end; }
+  .row label { color: var(--muted); font-size: 13.5px; display: flex; gap: 6px; align-items: center; margin-right: auto; }
+  .examples { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+  .examples button { text-align: left; font-size: 13px; color: var(--muted); border-style: dashed; padding: 4px 10px; }
+  .tasks { list-style: none; margin: 14px 0 0; padding: 0; border-top: 1px solid var(--line); }
+  .tasks li { padding: 8px 6px; border-bottom: 1px solid var(--line); cursor: pointer; border-radius: 6px; }
+  .tasks li:hover { background: var(--bg); }
+  .tasks li.current { background: var(--bg); outline: 1px solid var(--accent); }
+  .tasks .req { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tasks .sub { color: var(--muted); font-size: 12px; display: flex; gap: 8px; align-items: center; }
+  .badge { font-size: 11.5px; font-weight: 700; letter-spacing: .02em; padding: 1px 7px; border-radius: 5px;
+           border: 1px solid currentColor; white-space: nowrap; }
+  .s-SUCCESS { color: var(--ok); } .s-FAILED { color: var(--bad); } .s-PARTIAL { color: var(--warn); }
+  .s-NEEDS_INPUT { color: var(--ask); } .s-running, .s-interrupted { color: var(--muted); }
+  .empty { color: var(--muted); padding: 30px 6px; text-align: center; }
+  .title { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; }
+  .title h2 { font-size: 17px; margin: 0; overflow-wrap: anywhere; }
+  .reason { margin: 8px 0 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ask { margin-top: 14px; border: 1px solid var(--ask); border-radius: 10px; padding: 12px 14px; }
+  .ask .q { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 4px; }
+  .note { margin-top: 12px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--line); color: var(--muted); }
+  .note.bad { color: var(--bad); border-color: var(--bad); }
+  .spinner { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--muted);
+             border-right-color: transparent; animation: spin .8s linear infinite; vertical-align: -1px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  h3.sec { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 6px; }
+  .steps { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .steps li { border: 1px solid var(--line); border-radius: 7px; padding: 2px 9px; font-size: 13px; }
+  .steps .done { color: var(--ok); } .steps .failed { color: var(--bad); } .steps .running { color: var(--ask); }
+  .steps .pending, .steps .skipped { color: var(--muted); }
+  pre.log { background: var(--code); border-radius: 8px; padding: 10px 12px; margin: 0; font-size: 12.5px;
+            line-height: 1.55; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .report { overflow-x: auto; }
+  .report h3 { font-size: 16px; margin: 4px 0 8px; } .report h4 { font-size: 14px; margin: 16px 0 6px; }
+  .report p, .report ul { margin: 6px 0; }
+  .report table { border-collapse: collapse; font-size: 13px; margin: 6px 0; }
+  .report th, .report td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top; }
+  .report th { background: var(--bg); }
+  code { background: var(--code); border-radius: 4px; padding: 0 4px; font-size: 12.5px; overflow-wrap: anywhere; }
+  details summary { cursor: pointer; color: var(--muted); margin-top: 18px; }
+  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--bad);
+           color: #fff; padding: 8px 14px; border-radius: 8px; max-width: calc(100% - 32px); display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Worker</h1>
+  <div class="meta" id="meta"></div>
+</header>
+<div class="layout">
+  <aside class="panel">
+    <h2>New task</h2>
+    <form id="new">
+      <textarea id="request" placeholder="e.g. Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm" required></textarea>
+      <div class="row end">
+        <label title="Rule-based reading, planning and extraction only: no model calls"><input type="checkbox" id="rules"> rules only</label>
+        <button class="primary" type="submit" id="run">Run</button>
+      </div>
+    </form>
+    <div class="examples" id="examples"></div>
+    <ul class="tasks" id="tasks"></ul>
+  </aside>
+  <main class="panel" id="detail"><div class="empty">Start a task, or pick one from the list.</div></main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const EXAMPLES = [
+  "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm",
+  "Process the latest invoice from Acme",
+  "Process the latest invoice from Zenith Traders",
+  "Mark the latest Acme Corp invoice as paid",
+];
+let current = decodeURIComponent(location.hash.slice(1)) || null;
+let lastDetail = "";
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) node.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) if (c != null && c !== false && c !== "") node.append(c instanceof Node ? c : String(c));
+  return node;
+}
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `${r.status} ${r.statusText}`);
+  return data;
+}
+
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.style.display = "none", 6000);
+}
+
+function state(t) {
+  if (t.running) return "running";
+  return t.status || "interrupted";
+}
+
+function badge(t) {
+  const s = state(t);
+  const label = {running: "RUNNING", interrupted: "INTERRUPTED", NEEDS_INPUT: "NEEDS INPUT"}[s] || s;
+  return el("span", {class: `badge s-${s}`}, s === "running" ? [el("span", {class: "spinner"}), " "] : null, label);
+}
+
+function when(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? "" : d.toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+}
+
+async function loadMeta() {
+  const o = await api("/api/overview");
+  const meta = document.getElementById("meta");
+  const local = o.providers.filter(p => p.local), cloud = o.providers.filter(p => !p.local);
+  const order = o.prefer === "local" ? [...local, ...cloud] : [...cloud, ...local];
+  meta.replaceChildren(...[
+    el("span", {class: "chip"}, order.length ? "models: " + order.map(p => p.name).join(" → ") : "rules only (no models set up)"),
+    local.length && cloud.length ? el("span", {class: "chip"}, `${o.prefer} first`) : null,
+    o.critic ? el("span", {class: "chip"}, "critic on") : null,
+    el("a", {href: o.app_url + "/", target: "_blank", rel: "noopener"}, "company app ↗"),
+  ].filter(Boolean));
+  document.getElementById("rules").closest("label").hidden = !order.length;
+}
+
+async function loadTasks() {
+  const tasks = await api("/api/tasks");
+  const list = document.getElementById("tasks");
+  list.replaceChildren(...tasks.map(t => el("li", {class: t.task_id === current ? "current" : "", onclick: () => select(t.task_id)},
+    el("div", {class: "req", title: t.request}, t.request),
+    el("div", {class: "sub"}, badge(t), when(t.created_at)))));
+  if (!tasks.length) list.replaceChildren(el("li", {class: "empty"}, "No tasks yet."));
+}
+
+function select(id) {
+  current = id; lastDetail = "";
+  document.body.classList.add("has-task");
+  history.replaceState(null, "", "#" + encodeURIComponent(id));
+  if (matchMedia("(max-width: 820px)").matches) window.scrollTo(0, 0);
+  loadTasks(); loadDetail();
+}
+
+async function act(path, body, button) {
+  if (button) button.disabled = true;
+  try { await api(path, body); lastDetail = ""; await loadDetail(); loadTasks(); }
+  catch (e) { toast(e.message); if (button) button.disabled = false; }
+}
+
+function askCard(t) {
+  const p = t.pending;
+  const base = `/api/tasks/${encodeURIComponent(t.task_id)}`;
+  if (p.kind === "field") {
+    const input = el("input", {type: "text", placeholder: p.field ? `${p.field}…` : "answer"});
+    const send = el("button", {class: "primary", type: "submit"}, "Send");
+    const form = el("form", {class: "row", onsubmit: e => { e.preventDefault(); act(base + "/answer", {answer: input.value}, send); }}, input, send);
+    return el("div", {class: "ask"}, el("p", {class: "q"}, p.question), form);
+  }
+  const buttons = p.options.map((label, i) => {
+    const cls = label === "Approve" ? "primary" : (label === "Deny" || label === "Abort") ? "danger" : "";
+    const b = el("button", {class: cls, onclick: () => act(base + "/answer", {answer: String(i + 1)}, b)}, label);
+    return b;
+  });
+  return el("div", {class: "ask"}, el("p", {class: "q"}, p.question), el("div", {class: "row"}, buttons));
+}
+
+function render(t) {
+  const out = [el("div", {class: "title"}, el("h2", {}, t.request), badge(t))];
+  if (t.reason && !t.pending) out.push(el("p", {class: "reason"}, t.reason));
+  out.push(el("p", {class: "reason"}, `task ${t.task_id}` + (t.rules_only ? " · rules only" : "")));
+  if (t.error) out.push(el("div", {class: "note bad"}, t.error));
+  if (t.pending && !t.running) out.push(askCard(t));
+  if (!t.status && !t.running) {
+    const b = el("button", {class: "primary", onclick: () => act(`/api/tasks/${encodeURIComponent(t.task_id)}/resume`, {}, b)}, "Resume");
+    out.push(el("div", {class: "note"}, "This task was interrupted (the server stopped while it ran). It continues from its last saved step. ", b));
+  }
+  if (t.steps.length) {
+    out.push(el("h3", {class: "sec"}, "Plan"));
+    out.push(el("ul", {class: "steps"}, t.steps.map(s => el("li", {class: s.status, title: s.purpose || s.tool},
+      `${s.id} ${s.tool}` + (s.attempts > 1 ? ` ×${s.attempts}` : "")))));
+  }
+  if (t.lines.length) {
+    out.push(el("h3", {class: "sec"}, "Progress"));
+    out.push(el("pre", {class: "log"}, t.lines.join("\n")));
+  }
+  if (t.report_html && t.status && t.status !== "NEEDS_INPUT") {
+    out.push(el("h3", {class: "sec"}, "Report"));
+    const r = el("div", {class: "report"}); r.innerHTML = t.report_html;  // escaped on the server
+    out.push(r);
+  }
+  const trace = el("details", {ontoggle: async e => {
+    if (!e.target.open || e.target.dataset.loaded) return;
+    const events = await api(`/api/tasks/${encodeURIComponent(t.task_id)}/trace`);
+    e.target.dataset.loaded = "1";
+    e.target.append(el("pre", {class: "log"}, events.map(ev => JSON.stringify(ev)).join("\n")));
+  }}, el("summary", {}, "Full trace (every event, as recorded in trace.jsonl)"));
+  out.push(trace);
+  return out;
+}
+
+async function loadDetail() {
+  const box = document.getElementById("detail");
+  if (!current) return;
+  let t;
+  try { t = await api(`/api/tasks/${encodeURIComponent(current)}`); }
+  catch (e) { box.replaceChildren(el("div", {class: "empty"}, e.message)); return; }
+  const key = JSON.stringify(t);
+  if (key === lastDetail) return;  // unchanged: keep open <details>, focus and scroll
+  lastDetail = key;
+  box.replaceChildren(...render(t));
+}
+
+document.getElementById("new").addEventListener("submit", async e => {
+  e.preventDefault();
+  const run = document.getElementById("run"), text = document.getElementById("request");
+  run.disabled = true;
+  try {
+    const {task_id} = await api("/api/tasks", {request: text.value, rules_only: document.getElementById("rules").checked});
+    text.value = ""; select(task_id);
+  } catch (err) { toast(err.message); }
+  finally { run.disabled = false; }
+});
+document.getElementById("request").addEventListener("keydown", e => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) document.getElementById("run").click();
+});
+document.getElementById("examples").replaceChildren(...EXAMPLES.map(x =>
+  el("button", {type: "button", onclick: () => { document.getElementById("request").value = x; document.getElementById("request").focus(); }}, x)));
+
+loadMeta().catch(e => toast(e.message));
+loadTasks().catch(e => toast(e.message));
+if (current) { document.body.classList.add("has-task"); loadDetail(); }
+setInterval(() => { loadTasks().catch(() => {}); loadDetail(); }, 1500);
+</script>
+</body>
+</html>

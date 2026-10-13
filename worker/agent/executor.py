@@ -92,12 +92,20 @@ class Worker:
     # --- public API -----------------------------------------------------------------------
 
     def start(self, request: str) -> TaskState:
+        return self.advance(self.create(request))
+
+    def create(self, request: str) -> TaskState:
+        """Record a new task without running it (`advance` runs it), so a caller can show its id first."""
         request = " ".join(request.split())
         if not request:
             raise ValueError("the request is empty")
         state = TaskState(task_id=self.store.new_task_id(), request=request, created_at=now_iso())
         self._trace(state).emit("task_started", task_id=state.task_id, request=request)
         self.store.save(state)
+        return state
+
+    def advance(self, state: TaskState) -> TaskState:
+        """Run the task until it finishes or needs input."""
         return self._advance(state)
 
     def resume(self, task_id: str) -> TaskState:

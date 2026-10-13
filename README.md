@@ -79,6 +79,17 @@ worker doctor               # window 2: checks the app, documents, providers and
 worker run "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm"
 ```
 
+Or use the web page instead of the terminal (in window 2):
+
+```bash
+worker serve                # then open http://127.0.0.1:8800/
+```
+
+It starts tasks, shows their progress, puts questions and approvals on buttons, and shows each
+task's report and full trace. It uses the same tasks as the command line, so `worker status` and
+`worker answer` see what the page started and the other way round. It only listens on this
+computer: whoever can open it can approve writes to the company app.
+
 `worker doctor` prints a line per provider: ✓ ready, ✗ configured but not working (with the
 reason), – not set up. In PowerShell, put a request containing `$` in single quotes; in double
 quotes PowerShell reads `$4250` as a variable.
@@ -118,9 +129,12 @@ Two settings matter for any local server:
 
 | Model (Ollama / LM Studio name) | Download | Notes |
 |---|---|---|
-| `qwen2.5:3b` / `qwen2.5-3b-instruct` | about 2 GB | the default; fine on a CPU |
-| `qwen2.5:7b` / `qwen2.5-7b-instruct` | about 5 GB | noticeably better; wants a GPU or 16 GB of RAM |
-| `llama3.2:3b` / `llama-3.2-3b-instruct` | about 2 GB | an alternative small model |
+| `qwen2.5:3b` / `qwen2.5-3b-instruct` | about 2 GB | the default. Measured on a 4-core laptop CPU: the sample task in about a minute, 3 of the 4 live tests pass |
+| `qwen2.5:7b` / `qwen2.5-7b-instruct` | about 5 GB | a bigger model of the same family; wants a GPU or 16 GB of RAM |
+| `llama3.2:3b` / `llama-3.2-3b-instruct` | about 2 GB | not recommended: 1 of the 4 live tests on the same laptop, at half the speed |
+
+A model that is too weak does not cause wrong writes: in those runs every miss ended as a question
+or a stop with nothing written. Try a model with `OLLAMA_MODEL=… pytest -m live` before relying on it.
 
 Pick one with `OLLAMA_MODEL=` or `LMSTUDIO_MODEL=` in `.env`; `worker doctor` warns if that name
 is not on the server and lists what is. Models that think out loud (`<think>…</think>`) work too:
@@ -161,6 +175,20 @@ See `deploy/ollama/README.md` for the limits, a GPU option and running it withou
    http://localhost:1234.
 5. In `.env`: `LMSTUDIO_BASE_URL=http://localhost:1234/v1` and `LMSTUDIO_MODEL=` the name `lms ls`
    shows, then `worker doctor`. If you switch on authentication in LM Studio, also set `LMSTUDIO_API_KEY`.
+
+### Troubleshooting
+
+- **`worker doctor`: "nothing answering at http://localhost:…"**: the model server is not running.
+  Start Ollama, or in LM Studio start the server (Developer tab) and load a model.
+- **"model '…' not listed"**: set `OLLAMA_MODEL` / `LMSTUDIO_MODEL` in `.env` to one of the names
+  doctor lists (`ollama list` / `lms ls`).
+- **`ollama pull` keeps failing with "connect: network is unreachable" and addresses like
+  `[2606:…]`**: the network hands out IPv6 addresses but cannot route IPv6 traffic, and Ollama's
+  downloader does not fall back to IPv4. Fix IPv6 on the router, or switch IPv6 off for that
+  network connection in the system's network settings, then pull again. The worker itself is not
+  affected: its connections fall back to IPv4.
+- **A task with a local model takes a minute or more**: normal for a 3B model on a CPU. Keep
+  `LLM_PREFER=cloud` on such machines, or use a GPU.
 
 ### A model on another machine
 
@@ -225,6 +253,7 @@ flowchart LR
 | Verifier | `worker/agent/verifier.py` | trusts no tool output: its own HTTP client, re-reads the source document, compares stored records with what was meant |
 | Policy | `worker/safety/policy.py` | which writes need human approval |
 | Model layer | `worker/llm/` | one client for every OpenAI-compatible API, cloud or local: fallback chain, retries, resting rate-limited providers, budgets, disk cache, call log, JSON schema validation |
+| Web page | `worker/web/` | `worker serve`: a thin FastAPI layer over the same `Worker` and run store as the CLI; tasks run in background threads; localhost only |
 | Company app | `company_app/` | FastAPI + SQLite accounts-payable service with an HTML view and fault injection; imports nothing from `worker` |
 
 ## Design decisions
@@ -337,6 +366,7 @@ reruns a task offline with the same model answers.
 worker run "<request>" [--non-interactive] [--no-llm] [--offline] [--critic]
 worker answer TASK "<answer>"     worker resume TASK      worker replay TASK
 worker status [TASK]              worker trace TASK       worker doctor
+worker serve [--port 8800] [--no-llm] [--critic]      the same as a web page
 ```
 
 `TASK` is a task id, `last`, or a unique prefix. Exit codes: 0 SUCCESS, 1 FAILED, 2 PARTIAL,
@@ -346,7 +376,8 @@ worker status [TASK]              worker trace TASK       worker doctor
 ## Limitations
 
 - No OCR: scanned or image-only PDFs are reported as unreadable.
-- Single user, single process per task; no locking if two processes resume the same task.
+- Single user. The web page runs each task in one thread at a time, but nothing stops the CLI from
+  answering or resuming the same task at the same moment; use one or the other for a given task.
 - The rule-based extractor is tuned to common invoice layouts (labelled fields, a "Total" line).
   Unusual layouts depend on a model, and then still need the model's values to be in the document.
 - Free-tier rate limits: a rate-limited provider is skipped for a while and the next one (or a
@@ -377,7 +408,8 @@ worker status [TASK]              worker trace TASK       worker doctor
 ## Future work
 
 - OCR for scanned invoices, behind the same grounding checks.
-- Approvals and questions through a web page or chat instead of the terminal, for several users.
+- Several users: sign-in, roles (who may approve what) and an audit of who approved each write,
+  so the web page can be shared beyond one computer.
 - More task types (void an invoice, change a due date, reconcile a statement) as new intents.
 - Provider-native structured output where available, instead of validate-and-repair.
 - Adapters for real accounting APIs, with the same idempotency and read-back rules.
@@ -391,6 +423,7 @@ worker/tools/       document and company-app tools, field extraction
 worker/llm/         model client and prompts
 worker/safety/      approval policy
 worker/cli.py       command-line interface
+worker/web/         web page (`worker serve`)
 data/invoices/      sample invoices (PDF and text), data/ground_truth.json
 deploy/ollama/      Ollama in Docker with memory limits: compose file, setup script, README
 scripts/            demo.py, capped.sh (memory cap on Linux), make_invoices.py

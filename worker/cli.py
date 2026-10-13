@@ -3,6 +3,7 @@
   worker run "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm"
   worker answer TASK ANSWER      worker resume TASK      worker replay TASK
   worker status [TASK]           worker trace TASK       worker doctor
+  worker serve                   (the same, as a web page on http://127.0.0.1:8800/)
 
 TASK accepts a full id, `last`, or a unique prefix. Exit codes: 0 SUCCESS, 1 FAILED, 2 PARTIAL,
 3 NEEDS_INPUT.
@@ -221,6 +222,22 @@ def cmd_trace(args, cfg: Config) -> int:
     return 0
 
 
+def cmd_serve(args, cfg: Config) -> int:
+    import uvicorn
+
+    from worker.web import LOCAL_HOSTS, create_app
+
+    llm = _worker(cfg, args).llm
+    local = args.host in LOCAL_HOSTS
+    if not local:
+        console.print(f"[yellow]warning:[/] listening on {esc(args.host)}: anyone who can reach this port can "
+                      "start tasks and approve writes to the company app")
+    console.print(f"worker page: [bold]http://{esc(args.host)}:{args.port}/[/]  (Ctrl+C to stop)")
+    uvicorn.run(create_app(cfg, llm=llm, hosts=LOCAL_HOSTS if local else ["*"]), host=args.host,
+                port=args.port, log_level="warning", workers=1)
+    return 0
+
+
 # --- doctor -------------------------------------------------------------------------------
 
 def _mem_available_gb() -> float | None:
@@ -362,6 +379,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("trace", cmd_trace, "show a task's event trace")
     p.add_argument("task")
     add("doctor", cmd_doctor, "check the environment, the company app and the model providers")
+    p = add("serve", cmd_serve, "the same as a web page: start tasks, answer questions and approvals")
+    p.add_argument("--port", type=int, default=8800)
+    p.add_argument("--host", default="127.0.0.1", help="keep the default unless you know who can reach it")
+    p.add_argument("--no-llm", action="store_true", help="rules and templates only; no model calls")
+    p.add_argument("--critic", action="store_true", help="enable the critic model")
     return parser
 
 
