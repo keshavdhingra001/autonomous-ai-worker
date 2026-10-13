@@ -91,8 +91,10 @@ task's report and full trace. It uses the same tasks as the command line, so `wo
 computer: whoever can open it can approve writes to the company app.
 
 `worker doctor` prints a line per provider: ✓ ready, ✗ configured but not working (with the
-reason), – not set up. In PowerShell, put a request containing `$` in single quotes; in double
-quotes PowerShell reads `$4250` as a variable.
+reason), – not set up, and the order providers are asked in.
+
+In PowerShell, put a request that contains `$` in single quotes: inside double quotes PowerShell
+reads `$4250` as a variable.
 
 `python scripts/demo.py` starts its own app instance (port 8799, `var/demo.db`), resets it, and
 walks through five scenarios: the happy path, an ambiguous vendor, a write that fails after it was
@@ -133,12 +135,11 @@ Two settings matter for any local server:
 | `qwen2.5:7b` / `qwen2.5-7b-instruct` | about 5 GB | a bigger model of the same family; wants a GPU or 16 GB of RAM |
 | `llama3.2:3b` / `llama-3.2-3b-instruct` | about 2 GB | not recommended: 1 of the 4 live tests on the same laptop, at half the speed |
 
-A model that is too weak does not cause wrong writes: in those runs every miss ended as a question
-or a stop with nothing written. Try a model with `OLLAMA_MODEL=… pytest -m live` before relying on it.
-
 Pick one with `OLLAMA_MODEL=` or `LMSTUDIO_MODEL=` in `.env`; `worker doctor` warns if that name
-is not on the server and lists what is. Models that think out loud (`<think>…</think>`) work too:
-the thinking is stripped before the reply is read, but they are slower.
+is not on the server and lists what is. Try a model with `OLLAMA_MODEL=… pytest -m live` before
+relying on it. A model that is too weak does not cause wrong writes: in the runs above every miss
+ended as a question or a stop with nothing written. Models that think out loud (`<think>…</think>`)
+work too: the thinking is stripped before the reply is read, but they are slower.
 
 ### Ollama (Windows, macOS, Linux)
 
@@ -348,7 +349,7 @@ from their descriptions.
 | Groq (`openai/gpt-oss-120b`, free tier) | next cloud choice for the same roles, and the cloud critic |
 | OpenRouter (`openai/gpt-oss-20b:free`) | last cloud choice |
 | Ollama (`qwen2.5:3b`) and LM Studio (`qwen2.5-3b-instruct`), optional | every role, on this machine or another one ([Local models](#local-models)) |
-| FastAPI, uvicorn, SQLite | the simulated company app |
+| FastAPI, uvicorn, SQLite | the simulated company app; FastAPI also serves the web page |
 | httpx, pydantic v2, pypdf, python-dotenv, rich | HTTP, schemas and validation, PDF text, config, CLI |
 | pytest, ruff, fpdf2 | tests, lint, generating the sample PDFs (`scripts/make_invoices.py`) |
 
