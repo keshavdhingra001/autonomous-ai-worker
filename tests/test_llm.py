@@ -61,6 +61,8 @@ class Script:
 
 @pytest.fixture
 def keyed(cfg):
+    # the fallback tests script gemini as the first provider and groq as the next, whatever config.toml says
+    cfg.llm.providers.sort(key=lambda p: p.name != "gemini")
     for p in cfg.llm.providers:
         p.api_key = SecretStr("test-key") if p.name in ("gemini", "groq") else None
     return cfg

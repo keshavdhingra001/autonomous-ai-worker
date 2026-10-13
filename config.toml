@@ -41,18 +41,18 @@ prefer = "cloud"            # "cloud" or "local": which group is asked first; ov
 # server you run yourself) when its base URL is set. Model and base URL can be overridden with
 # <NAME>_MODEL / <NAME>_BASE_URL environment variables.
 [[llm.providers]]
-name = "gemini"
-base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
-model = "gemini-flash-latest"
-api_key_env = "GEMINI_API_KEY"
-roles = ["understand", "plan", "extract"]
-
-[[llm.providers]]
 name = "groq"
 base_url = "https://api.groq.com/openai/v1"
 model = "openai/gpt-oss-120b"
 api_key_env = "GROQ_API_KEY"
 roles = ["understand", "plan", "extract", "critic"]
+
+[[llm.providers]]
+name = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-flash-latest"
+api_key_env = "GEMINI_API_KEY"
+roles = ["understand", "plan", "extract"]
 
 [[llm.providers]]
 name = "openrouter"

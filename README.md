@@ -60,8 +60,8 @@ optional, and the worker uses whatever is set up on that machine.
 
 | Provider | Get it | `.env` line |
 |---|---|---|
-| Google Gemini (free tier) | https://aistudio.google.com/apikey | `GEMINI_API_KEY=...` |
 | Groq (free tier) | https://console.groq.com/keys | `GROQ_API_KEY=...` |
+| Google Gemini (free tier) | https://aistudio.google.com/apikey | `GEMINI_API_KEY=...` |
 | OpenRouter (`:free` models) | https://openrouter.ai/keys | `OPENROUTER_API_KEY=...` |
 | Ollama on this or another machine | [Local models](#local-models) | `OLLAMA_BASE_URL=http://localhost:11434/v1` |
 | LM Studio on this machine | [Local models](#local-models) | `LMSTUDIO_BASE_URL=http://localhost:1234/v1` |
@@ -349,8 +349,8 @@ from their descriptions.
 
 | | Used for |
 |---|---|
-| Google Gemini (`gemini-flash-latest`, AI Studio free tier) | first cloud choice for understanding, planning, extraction |
-| Groq (`openai/gpt-oss-120b`, free tier) | next cloud choice for the same roles, and the cloud critic |
+| Groq (`openai/gpt-oss-120b`, free tier) | first cloud choice for understanding, planning, extraction, and the cloud critic |
+| Google Gemini (`gemini-flash-latest`, AI Studio free tier, a small daily quota) | next cloud choice for understanding, planning, extraction |
 | OpenRouter (`nvidia/nemotron-3-super-120b-a12b:free`) | last cloud choice |
 | Ollama (`qwen2.5:3b`) and LM Studio (`qwen2.5-3b-instruct`), optional | every role, on this machine or another one ([Local models](#local-models)) |
 | FastAPI, uvicorn, SQLite | the simulated company app; FastAPI also serves the web page |
