@@ -2,6 +2,7 @@
 
     MEM_MAX=1G scripts/capped.sh .venv/bin/pytest -m live
     LLM_PREFER=local pytest -m live      # local model server first, cloud as backup
+    LLM_PLANNER=cloud pytest -m live     # who writes plans (auto, local, cloud, template)
 """
 
 import os
@@ -18,7 +19,7 @@ from worker.schemas import FinalStatus
 
 # Read at import: the autouse fixture in conftest clears these from the environment of every test.
 ENV = {k: v for k, v in dotenv_values(ROOT / ".env").items() if v} if (ROOT / ".env").exists() else {}
-ENV.update({k: v for k, v in os.environ.items() if v and k.endswith(("_API_KEY", "_BASE_URL", "_MODEL", "PREFER"))})
+ENV.update({k: v for k, v in os.environ.items() if v and k.endswith(("_API_KEY", "_BASE_URL", "_MODEL", "PREFER", "PLANNER"))})
 SOURCES = ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")
 CRITICS = ("GROQ_API_KEY", "GEMINI_API_KEY", "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")
 
@@ -34,6 +35,7 @@ def live_cfg(cfg):
         p.model = ENV.get(f"{p.name.upper()}_MODEL", p.model)
         p.base_url = ENV.get(f"{p.name.upper()}_BASE_URL", p.base_url).rstrip("/")
     cfg.llm.prefer = ENV.get("LLM_PREFER", cfg.llm.prefer).strip().lower()
+    cfg.llm.planner = ENV.get("LLM_PLANNER", cfg.llm.planner).strip().lower()
     return cfg
 
 
@@ -69,3 +71,19 @@ def test_live_mark_paid(live_cfg, app_server):
     assert state.status == FinalStatus.SUCCESS, f"{state.reason}\nnotes: {state.notes}"
     stored = app_server.invoices()[0]
     assert (stored["id"], stored["status"]) == (record["id"], "paid")
+
+
+@pytest.mark.skipif(not any(ENV.get(k) for k in ("OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")),
+                    reason="no local model server in .env")
+def test_live_local_only_without_cloud_keys(live_cfg, app_server):
+    """The offline setup: no cloud key at all, so the local model understands, plans and extracts."""
+    for p in live_cfg.llm.providers:
+        if not p.local:
+            p.api_key = None
+    state = Worker(live_cfg, llm=LLMClient(live_cfg)).start(
+        "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm")
+    assert state.status == FinalStatus.SUCCESS, f"{state.reason}\nnotes: {state.notes}"
+    local = {p.name for p in live_cfg.llm.providers if p.local}
+    called = [f.stem.rsplit("-", 1)[1] for f in (live_cfg.paths.runs_dir / state.task_id / "llm").glob("*.json")]
+    assert called and set(called) <= local, called  # no cloud provider was contacted
+    assert "plan" in " ".join(f.name for f in (live_cfg.paths.runs_dir / state.task_id / "llm").glob("*.json"))

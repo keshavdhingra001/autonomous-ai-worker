@@ -75,6 +75,21 @@ When both cloud and local providers are set up, `LLM_PREFER` decides which group
 cloud as a backup when the local model is off or fails. A provider that answers "rate limited" is
 skipped for as long as it asks (a minute if it does not say), one that cannot be reached for 30 s.
 
+`LLM_PLANNER` decides who writes the plan, the slowest model job on a CPU. `worker doctor` shows
+the result in its `planner` line.
+
+| Set up | `LLM_PLANNER=auto` (the default) |
+|---|---|
+| local models only | the local model plans, so everything works offline |
+| cloud only, or both with `LLM_PREFER=cloud` | the cloud model plans; a local model never does |
+| both with `LLM_PREFER=local` | the built-in template plans: no slow local planning call |
+| no models | the built-in template plans |
+
+`LLM_PLANNER=cloud` lets the cloud plan even with `LLM_PREFER=local` (the plan prompt holds the
+request and the tool list, never the invoice), `local` makes the local model plan, and `template`
+never asks a model. Whoever plans, the plan is validated before it runs, and when no valid plan
+comes back the template is used.
+
 ### 3. Run
 
 ```bash
@@ -121,7 +136,9 @@ instead of freezing the machine.
 
 Ollama and LM Studio both serve models through the same OpenAI-compatible API the cloud providers
 use, so either one (or both) can do every model job: reading the request, planning, extracting
-fields and the critic check. A weak model cannot cause a wrong write: its replies go through the
+fields and the critic check. With no cloud key set, a local model does all of them and nothing
+leaves the machine. With cloud keys set as well, local models do not plan by default (see
+`LLM_PLANNER` above). A weak model cannot cause a wrong write: its replies go through the
 same validation and grounding checks, and a reply that fails them is replaced by the next provider
 or the rule-based fallback. It can only make a task slower, and time spent waiting on models does
 not count against the task's time limit.
@@ -135,7 +152,7 @@ Two settings matter for any local server:
 
 | Model (Ollama / LM Studio name) | Download | Notes |
 |---|---|---|
-| `qwen2.5:3b` / `qwen2.5-3b-instruct` | about 2 GB | the default. Measured on a 4-core laptop CPU: the sample task in about a minute, 3 of the 4 live tests pass |
+| `qwen2.5:3b` / `qwen2.5-3b-instruct` | about 2 GB | the default. Measured on a 4-core laptop CPU with no cloud key: the sample task in about 25 s once the model is loaded (the plan is about half of it), about a minute for the first task; it misreads the vendor in "book the newest Globex Ltd bill" and asks for it |
 | `qwen2.5:7b` / `qwen2.5-7b-instruct` | about 5 GB | a bigger model of the same family; wants a GPU or 16 GB of RAM |
 | `llama3.2:3b` / `llama-3.2-3b-instruct` | about 2 GB | not recommended: 1 of the 4 live tests on the same laptop, at half the speed |
 
@@ -192,8 +209,9 @@ See `deploy/ollama/README.md` for the limits, a GPU option and running it withou
   downloader does not fall back to IPv4. Fix IPv6 on the router, or switch IPv6 off for that
   network connection in the system's network settings, then pull again. The worker itself is not
   affected: its connections fall back to IPv4.
-- **A task with a local model takes a minute or more**: normal for a 3B model on a CPU. Keep
-  `LLM_PREFER=cloud` on such machines, or use a GPU.
+- **A task with a local model takes a minute or more**: normal for a 3B model on a CPU, and most
+  of it is the plan. With cloud keys set, `LLM_PREFER=local` already skips local planning; with
+  local models only, `LLM_PLANNER=template` does. Otherwise keep `LLM_PREFER=cloud`, or use a GPU.
 
 ### A model on another machine
 
@@ -274,6 +292,8 @@ flowchart LR
 - **Validated plans, template fallback.** A model plan gets one repair turn with the validation
   errors, then the intent's template plan is used. A plan whose arguments turn out wrong at run time
   (bad reference, invalid input) is replanned at most `max_replans` times; template plans never are.
+  Which model may plan depends on the setup (`LLM_PLANNER`): a slow local model plans only when it
+  is the only model there is, so an offline setup keeps its whole workflow.
 - **Writes are idempotent by construction.** `app_create` looks for the record first, sends an
   `Idempotency-Key` derived from the content, and when the outcome of a write is unknown (timeout,
   5xx) reads back before reporting anything. Retrying is therefore always safe, and a crash right
@@ -377,7 +397,8 @@ worker serve [--port 8800] [--no-llm] [--critic]      the same as a web page
 
 `TASK` is a task id, `last`, or a unique prefix. Exit codes: 0 SUCCESS, 1 FAILED, 2 PARTIAL,
 3 NEEDS_INPUT. Settings live in `config.toml`; keys and overrides (`<PROVIDER>_MODEL`,
-`<PROVIDER>_BASE_URL`, `LLM_PREFER`, `COMPANY_APP_URL`, `CRITIC_ENABLED`) in `.env` (see `.env.example`).
+`<PROVIDER>_BASE_URL`, `LLM_PREFER`, `LLM_PLANNER`, `COMPANY_APP_URL`, `CRITIC_ENABLED`) in `.env` (see
+`.env.example`).
 
 ## Limitations
 

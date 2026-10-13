@@ -42,7 +42,7 @@ def answer(web, task, label):
 def test_page_and_overview(web):
     assert "<title>AI Worker</title>" in web.get("/").text
     overview = web.get("/api/overview").json()
-    assert overview["providers"] == [] and overview["prefer"] == "cloud"
+    assert overview["providers"] == [] and overview["prefer"] == "cloud" and overview["planning"] == "template"
 
 
 def test_task_runs_and_reports(web, app_server):

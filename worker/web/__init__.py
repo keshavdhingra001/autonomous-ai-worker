@@ -117,7 +117,7 @@ def create_app(cfg: Config, *, llm=None, hosts: tuple[str, ...] | list[str] = LO
         providers = [] if llm is None else [
             {"name": p.name, "model": p.model, "local": p.local} for p in llm.providers]
         return {"app_url": cfg.app.base_url, "prefer": cfg.llm.prefer, "providers": providers,
-                "critic": cfg.llm.critic_enabled}
+                "planning": "template" if llm is None else llm.planning, "critic": cfg.llm.critic_enabled}
 
     @app.get("/api/tasks")
     def tasks(limit: int = 30) -> list[dict]:

@@ -7,10 +7,11 @@ import pytest
 from pydantic import BaseModel, SecretStr
 
 from tests.fakes import FakeLLM
+from tests.test_scenarios import drive
 from worker.agent.executor import Worker
 from worker.agent.state import RunStore
 from worker.config import load_config
-from worker.llm.client import LLMClient, LLMUnavailable, parse_json, provider_order
+from worker.llm.client import LLMClient, LLMUnavailable, parse_json, planning, provider_order
 from worker.schemas import FinalStatus, TaskState
 
 HAPPY = "Find the latest invoice from Acme Corp, extract amount and due date, enter it, confirm"
@@ -197,7 +198,7 @@ def test_local_servers_come_after_cloud_unless_preferred(keyed, monkeypatch):
     keyed.llm.prefer = "local"
     assert [p.name for p in provider_order(keyed)] == ["ollama", "lmstudio", "gemini", "groq"]
     s, _ = session(keyed, Script(ollama=[chat('{"answer": 1}')]))
-    assert s.complete_json("plan", "sys", "u", Answer)[1] == "ollama"
+    assert s.complete_json("extract", "sys", "u", Answer)[1] == "ollama"
 
 
 def test_prefer_comes_from_the_environment(monkeypatch):
@@ -256,6 +257,137 @@ def test_everything_resting_is_unavailable_and_says_why(keyed):
     assert not s.available("plan")
     with pytest.raises(LLMUnavailable, match=r"gemini, groq rate limited or unreachable"):
         s.complete_json("plan", "sys", "b", Answer)
+
+
+# --- who plans: a local model, a cloud model, or the template -----------------------------------
+
+@pytest.mark.parametrize("cloud, local, prefer, planner, expected", [
+    (False, True, "cloud", "auto", "local"),       # local only: plans offline
+    (True, False, "cloud", "auto", "cloud"),       # cloud only
+    (True, True, "cloud", "auto", "cloud"),        # both, cloud first
+    (True, True, "local", "auto", "template"),     # both, local first: no slow local planning call
+    (True, True, "local", "cloud", "cloud"),       # cloud-assisted planning switched on
+    (True, True, "cloud", "local", "local"),
+    (True, True, "cloud", "template", "template"),
+    (False, False, "cloud", "auto", "template"),   # no model at all
+])
+def test_planning_follows_the_setup(cfg, monkeypatch, cloud, local, prefer, planner, expected):
+    if cloud:
+        provider(cfg, "groq").api_key = SecretStr("k")
+    if local:
+        serve_locally(cfg, monkeypatch, "ollama")
+    cfg.llm.prefer, cfg.llm.planner = prefer, planner
+    assert planning(cfg) == expected
+
+
+def test_planner_comes_from_the_environment(monkeypatch):
+    assert load_config(env_file=None).llm.planner == "auto"
+    monkeypatch.setenv("LLM_PLANNER", " Cloud ")
+    assert load_config(env_file=None).llm.planner == "cloud"
+    monkeypatch.setenv("LLM_PLANNER", "fast")
+    with pytest.raises(ValueError, match="LLM_PLANNER must be"):
+        load_config(env_file=None)
+
+
+def provider(cfg, name):
+    return next(p for p in cfg.llm.providers if p.name == name)
+
+
+MARK_PAID_PLAN = plan(("p1", "app_search", {"vendor": "Acme Corp", "pick": "latest"}),
+                      ("p2", "app_update", {"id": ref("p1.id"), "changes": {"status": "paid"}}))
+
+
+def models(intent="process_invoice", down=()):
+    """MockTransport handler that answers every role like a model; records (provider, role) per answer.
+
+    Providers in `down` refuse the connection, like a server that is off or a laptop that is offline.
+    """
+    calls = []
+
+    def reply(request):
+        name = HOSTS[request.url.host]
+        if name in down:
+            raise httpx.ConnectError("refused")
+        system = json.loads(request.content)["messages"][0]["content"]
+        if "classify" in system:
+            role, body = "understand", {"intent": intent, "vendor": "Acme Corp", "invoice_number": None}
+        elif "plan a business task" in system:
+            role, body = "plan", GOOD_PLAN if intent == "process_invoice" else MARK_PAID_PLAN
+        else:
+            role, body = "extract", ACME_SNIPPETS
+        calls.append((name, role))
+        return chat(json.dumps(body))
+
+    return calls, httpx.MockTransport(reply)
+
+
+def test_local_only_setup_runs_offline_end_to_end(cfg, app_server, monkeypatch):
+    """No cloud key at all: the local model understands, plans and extracts; nothing else is contacted."""
+    serve_locally(cfg, monkeypatch, "ollama")
+    assert not any(p.api_key for p in cfg.llm.providers)
+    calls, transport = models()
+    state = Worker(cfg, llm=LLMClient(cfg, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert (state.spec.source, state.plan.source, state.plan.provider, state.facts["extractor"]) == (
+        "llm", "llm", "ollama", "llm:ollama")
+    assert calls == [("ollama", "understand"), ("ollama", "plan"), ("ollama", "extract")]
+
+    calls, transport = models("mark_invoice_paid")
+    state, _ = drive(Worker(cfg, llm=LLMClient(cfg, transport=transport)), "Mark the latest Acme Corp invoice as paid",
+                     "approve", expect_questions=["approval"])
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert (state.plan.source, state.plan.provider) == ("llm", "ollama") and app_server.invoices()[0]["status"] == "paid"
+    assert calls == [("ollama", "understand"), ("ollama", "plan")]
+
+
+def test_local_only_setup_with_the_server_off_still_completes(cfg, app_server, monkeypatch):
+    serve_locally(cfg, monkeypatch, "ollama")
+    calls, transport = models(down=("ollama",))
+    state = Worker(cfg, llm=LLMClient(cfg, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert (state.spec.source, state.plan.source, state.facts["extractor"]) == ("rules", "template", "rules")
+    assert calls == [] and state.usage["llm_calls"] == 0  # a refused connection is not a model call
+
+
+def test_local_first_with_cloud_backup_plans_with_the_template(keyed, app_server, monkeypatch):
+    serve_locally(keyed, monkeypatch, "ollama")
+    keyed.llm.prefer = "local"
+    calls, transport = models()
+    state = Worker(keyed, llm=LLMClient(keyed, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.plan.source == "template" and state.facts["extractor"] == "llm:ollama"
+    assert calls == [("ollama", "understand"), ("ollama", "extract")]  # no planning call at all
+
+
+def test_cloud_assisted_planning_with_local_first(keyed, app_server, monkeypatch):
+    serve_locally(keyed, monkeypatch, "ollama")
+    keyed.llm.prefer, keyed.llm.planner = "local", "cloud"
+    calls, transport = models()
+    state = Worker(keyed, llm=LLMClient(keyed, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert (state.plan.source, state.plan.provider) == ("llm", "gemini")
+    assert calls == [("ollama", "understand"), ("gemini", "plan"), ("ollama", "extract")]
+
+
+def test_cloud_first_and_offline_falls_back_to_local_reading_and_the_template(keyed, app_server, monkeypatch):
+    """Keys are set but the laptop is offline: the local model reads, the template plans."""
+    serve_locally(keyed, monkeypatch, "ollama")
+    calls, transport = models(down=("gemini", "groq"))
+    state = Worker(keyed, llm=LLMClient(keyed, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.plan.source == "template" and state.facts["extractor"] == "llm:ollama"
+    assert calls == [("ollama", "understand"), ("ollama", "extract")]
+
+
+def test_a_plan_cached_from_a_local_model_is_not_reused_once_the_cloud_plans(cfg, app_server, monkeypatch):
+    serve_locally(cfg, monkeypatch, "ollama")
+    _, transport = models()
+    assert Worker(cfg, llm=LLMClient(cfg, transport=transport)).start(HAPPY).plan.provider == "ollama"
+    provider(cfg, "groq").api_key = SecretStr("k")  # a cloud key is added: the cloud plans from now on
+    calls, transport = models()
+    state = Worker(cfg, llm=LLMClient(cfg, transport=transport)).start(HAPPY)
+    assert state.status == FinalStatus.SUCCESS, state.reason
+    assert state.plan.provider == "groq" and calls == [("groq", "plan")]  # reading and extraction were cached
 
 
 def test_time_waiting_on_models_does_not_count_against_the_time_limit(cfg, app_server):

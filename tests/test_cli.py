@@ -60,6 +60,7 @@ def test_doctor_shows_the_order_providers_are_asked_in(cfg, monkeypatch, capsys)
     assert cli.cmd_doctor(None, cfg) == 0
     out = " ".join(capsys.readouterr().out.split())
     assert "local first: ollama → groq (LLM_PREFER=cloud to flip)" in out
+    assert "planner built-in templates (local models come first" in out
     assert "no model available" not in out  # once said so when every provider also served the critic
 
 
@@ -67,7 +68,8 @@ def test_doctor_with_one_group_says_only(cfg, monkeypatch, capsys):
     provider(cfg, "ollama", base_url="http://localhost:11434/v1")
     monkeypatch.setattr(cli.httpx, "get", fake_get(ids=["qwen2.5:3b"]))
     cli.cmd_doctor(None, cfg)
-    assert "local only: ollama" in " ".join(capsys.readouterr().out.split())
+    out = " ".join(capsys.readouterr().out.split())
+    assert "local only: ollama" in out and "planner local model, works offline: ollama" in out
 
 
 def test_doctor_without_any_model(cfg, monkeypatch, capsys):

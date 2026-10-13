@@ -12,6 +12,8 @@ order, the preferred group first (`prefer` / LLM_PREFER: cloud or local). Per pr
   401 / 403 / 404             → next provider, and skip this one for the rest of the process
   reply not valid JSON/schema → one repair turn with the validation error, then next provider
 
+Plans are written only by the group that `planning()` picks (local, cloud, or neither: the template).
+
 Network calls count against the task's budget (cache hits are free). Replies are cached on disk by
 prompt, and every call is logged to runs/<task>/llm/NNN-<role>-<provider>.json.
 """
@@ -110,6 +112,25 @@ def provider_order(cfg: Config) -> list[ProviderCfg]:
     return sorted((p for p in cfg.llm.providers if p.enabled), key=lambda p: p.local != local_first)
 
 
+def planning(cfg: Config) -> str:
+    """Who writes plans: "local", "cloud" or "template" (no model; the intent's built-in template).
+
+    With planner = "auto": local models plan only when no cloud model is set up, so a local-only setup
+    works offline end to end; the cloud plans when it is set up and preferred; and with local models
+    first and the cloud as backup, the template is used, which skips the slow local planning call
+    (LLM_PLANNER=cloud lets the cloud plan instead). A plan that is not valid always falls back to
+    the template.
+    """
+    if cfg.llm.planner != "auto":
+        return cfg.llm.planner
+    groups = {p.local for p in cfg.llm.providers if p.enabled and "plan" in p.roles}
+    if groups == {True}:
+        return "local"
+    if groups == {False} or (groups and cfg.llm.prefer == "cloud"):
+        return "cloud"
+    return "template"
+
+
 class LLMClient:
     """Process-wide: holds the HTTP client, the cache, and which providers are ruled out or resting."""
 
@@ -118,6 +139,7 @@ class LLMClient:
         self.cfg = cfg
         self.offline = offline
         self.providers = provider_order(cfg)
+        self.planning = planning(cfg)
         self.disabled: dict[str, str] = {}
         self.resting: dict[str, float] = {}  # provider -> clock() time until which it is skipped
         self.sleep = sleep
@@ -131,8 +153,14 @@ class LLMClient:
     def usable(self, p: ProviderCfg) -> bool:
         return p.name not in self.disabled and self.resting.get(p.name, 0.0) <= self.clock()
 
+    def serves(self, p: ProviderCfg, role: str) -> bool:
+        """Whether `p` takes `role`: one of its roles, and for "plan" also in the group that plans."""
+        if role not in p.roles:
+            return False
+        return role != "plan" or self.planning == ("local" if p.local else "cloud")
+
     def has_role(self, role: str) -> bool:
-        return any(role in p.roles and self.usable(p) for p in self.providers)
+        return any(self.serves(p, role) and self.usable(p) for p in self.providers)
 
     def rest(self, name: str, seconds: float) -> None:
         self.resting[name] = self.clock() + min(seconds, MAX_REST_S)
@@ -191,6 +219,11 @@ class LLMSession:
         """Ask for a JSON object matching `schema`. Returns (object, provider name)."""
         key = self.client.cache_key(role, system, user, schema)
         hit = self.client.cache_get(key)
+        # outside a replay, a cached reply counts only if its provider may still take the role
+        # (a plan cached by a local model is not used once the cloud plans, and the other way round)
+        if hit is not None and not self.client.offline and not any(
+                p.name == hit.get("provider") and self.client.serves(p, role) for p in self.client.cfg.llm.providers):
+            hit = None
         if hit is not None:
             try:
                 obj = schema.model_validate(hit["parsed"])
@@ -203,12 +236,12 @@ class LLMSession:
         if self.client.offline:
             raise LLMUnavailable("offline mode and no cached reply for this prompt")
 
-        candidates = [p for p in self.client.providers if role in p.roles and self.client.usable(p)]
+        candidates = [p for p in self.client.providers if self.client.serves(p, role) and self.client.usable(p)]
         if avoid:
             candidates.sort(key=lambda p: p.name == avoid)  # prefer a different provider, keep it as fallback
         if not candidates:
-            resting = [p.name for p in self.client.providers if role in p.roles and p.name in self.client.resting
-                       and p.name not in self.client.disabled]
+            resting = [p.name for p in self.client.providers if self.client.serves(p, role)
+                       and p.name in self.client.resting and p.name not in self.client.disabled]
             why = f" ({', '.join(resting)} rate limited or unreachable, skipped for now)" if resting else ""
             raise LLMUnavailable(f"no model provider available for {role!r}{why}")
         errors = []

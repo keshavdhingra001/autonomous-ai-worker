@@ -77,6 +77,7 @@ class LLMCfg(_Strict):
     critic_enabled: bool
     max_critic_calls: int
     prefer: Literal["cloud", "local"]
+    planner: Literal["auto", "local", "cloud", "template"] = "auto"
     providers: list[ProviderCfg]
 
 
@@ -112,6 +113,12 @@ def load_config(path: Path | None = None, env_file: Path | None = ROOT / ".env")
         if prefer not in ("cloud", "local"):
             raise ValueError(f"LLM_PREFER must be 'cloud' or 'local', not {os.environ['LLM_PREFER']!r}")
         cfg.llm.prefer = prefer
+    planner = os.environ.get("LLM_PLANNER", "").strip().lower()
+    if planner:
+        if planner not in ("auto", "local", "cloud", "template"):
+            raise ValueError("LLM_PLANNER must be 'auto', 'local', 'cloud' or 'template', "
+                             f"not {os.environ['LLM_PLANNER']!r}")
+        cfg.llm.planner = planner
     for p in cfg.llm.providers:
         prefix = p.name.upper()
         p.base_url = os.environ.get(f"{prefix}_BASE_URL", p.base_url).rstrip("/")

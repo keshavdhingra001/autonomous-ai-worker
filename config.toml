@@ -35,6 +35,11 @@ default_currency = "USD"
 critic_enabled = false      # override with CRITIC_ENABLED=1
 max_critic_calls = 2
 prefer = "cloud"            # "cloud" or "local": which group is asked first; override with LLM_PREFER
+planner = "auto"            # who writes plans: "auto", "local", "cloud" or "template"; override with LLM_PLANNER.
+                            # auto: local models plan only when no cloud model is set up (offline setups),
+                            # the cloud plans when it is set up and preferred, and with local models
+                            # first and the cloud as backup the built-in template is used (no slow
+                            # local planning call; LLM_PLANNER=cloud lets the cloud plan instead)
 
 # Providers are tried in order for each role: the preferred group (cloud or local) first, each
 # group in the order below. A cloud provider is active when its key is set, a local one (a model

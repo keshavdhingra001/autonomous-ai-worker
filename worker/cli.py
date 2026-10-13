@@ -25,7 +25,7 @@ from rich.table import Table
 from worker.agent.executor import Worker
 from worker.agent.state import RunStore
 from worker.config import Config, load_config
-from worker.llm.client import LLMClient, provider_order
+from worker.llm.client import LLMClient, planning, provider_order
 from worker.schemas import FinalStatus, TaskState
 from worker.tools.files import SUPPORTED
 
@@ -282,6 +282,20 @@ def _check_provider(p) -> tuple[str, str]:
     return "warn", f"model {p.model!r} not listed{listed}; check {p.name.upper()}_MODEL"
 
 
+def _planner_row(cfg: Config, up: list) -> tuple[str, str, str]:
+    """Who writes plans, as `planning()` decides it, among the providers that answered."""
+    mode = planning(cfg)
+    if mode == "template":
+        why = ("LLM_PLANNER=template" if cfg.llm.planner == "template" else
+               "local models come first, so the slow local planning call is skipped; "
+               "LLM_PLANNER=cloud lets the cloud plan, LLM_PLANNER=local the local model")
+        return "planner", "ok", f"built-in templates ({why})"
+    names = [p.name for p in up if "plan" in p.roles and p.local == (mode == "local")]
+    if not names:
+        return "planner", "warn", f"{mode} planning, but no {mode} model is up: built-in templates"
+    where = "local model, works offline" if mode == "local" else "cloud model"
+    return "planner", "ok", f"{where}: {' → '.join(names)}; the template if no valid plan comes back"
+
 def cmd_doctor(args, cfg: Config) -> int:
     rows: list[tuple[str, str, str]] = []
     py = sys.version_info
@@ -327,6 +341,7 @@ def cmd_doctor(args, cfg: Config) -> int:
             rows.append(("llm order", "ok", f"{cfg.llm.prefer} first: {order} (LLM_PREFER={flip} to flip)"))
         else:
             rows.append(("llm order", "ok", f"{'local' if True in groups else 'cloud'} only: {order}"))
+        rows.append(_planner_row(cfg, up))
     if cfg.llm.critic_enabled:
         critics = [p.name for p in enabled if "critic" in p.roles]
         rows.append(("critic", "ok" if critics else "warn",

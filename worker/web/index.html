@@ -170,6 +170,7 @@ async function loadMeta() {
   meta.replaceChildren(...[
     el("span", {class: "chip"}, order.length ? "models: " + order.map(p => p.name).join(" → ") : "rules only (no models set up)"),
     local.length && cloud.length ? el("span", {class: "chip"}, `${o.prefer} first`) : null,
+    order.length ? el("span", {class: "chip"}, o.planning === "template" ? "plans: templates" : `plans: ${o.planning} model`) : null,
     o.critic ? el("span", {class: "chip"}, "critic on") : null,
     el("a", {href: o.app_url + "/", target: "_blank", rel: "noopener"}, "company app ↗"),
   ].filter(Boolean));
