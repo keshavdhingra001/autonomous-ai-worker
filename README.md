@@ -349,8 +349,8 @@ from their descriptions.
 
 | | Used for |
 |---|---|
-| Groq (`openai/gpt-oss-120b`, free tier) | first cloud choice for understanding, planning, extraction, and the cloud critic |
-| Google Gemini (`gemini-flash-latest`, AI Studio free tier, a small daily quota) | next cloud choice for understanding, planning, extraction |
+| Groq (`openai/gpt-oss-120b`, free tier) | first cloud choice for understanding, planning, extraction and the critic |
+| Google Gemini (`gemini-flash-latest`, AI Studio free tier, a small daily quota) | next cloud choice for the same roles (the critic prefers it when Groq did the extraction) |
 | OpenRouter (`nvidia/nemotron-3-super-120b-a12b:free`) | last cloud choice |
 | Ollama (`qwen2.5:3b`) and LM Studio (`qwen2.5-3b-instruct`), optional | every role, on this machine or another one ([Local models](#local-models)) |
 | FastAPI, uvicorn, SQLite | the simulated company app; FastAPI also serves the web page |

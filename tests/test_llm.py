@@ -422,15 +422,11 @@ def critic_cfg(cfg):
     return cfg
 
 
-def test_critic_uses_its_own_budget_and_prefers_another_provider(keyed, monkeypatch):
+def test_critic_uses_its_own_budget_and_prefers_another_provider(keyed):
     keyed.llm.max_critic_calls = 1
-    for p in keyed.llm.providers:
-        if p.name == "ollama":
-            p.base_url = "http://ollama.test/v1"
-    monkeypatch.setitem(HOSTS, "ollama.test", "ollama")
-    script = Script(ollama=[chat('{"answer": 1}')])
+    script = Script(groq=[chat('{"answer": 1}')])
     s, state = session(keyed, script)
-    assert s.complete_json("critic", "sys", "u", Answer, avoid="groq")[1] == "ollama"
+    assert s.complete_json("critic", "sys", "u", Answer, avoid="gemini")[1] == "groq"  # gemini comes first
     assert (state.usage["critic_calls"], state.usage["llm_calls"]) == (1, 0)
     assert not s.available("critic") and s.available("plan")
 

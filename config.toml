@@ -52,7 +52,7 @@ name = "gemini"
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "gemini-flash-latest"
 api_key_env = "GEMINI_API_KEY"
-roles = ["understand", "plan", "extract"]
+roles = ["understand", "plan", "extract", "critic"]
 
 [[llm.providers]]
 name = "openrouter"

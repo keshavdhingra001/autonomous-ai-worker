@@ -20,7 +20,7 @@ from worker.schemas import FinalStatus
 ENV = {k: v for k, v in dotenv_values(ROOT / ".env").items() if v} if (ROOT / ".env").exists() else {}
 ENV.update({k: v for k, v in os.environ.items() if v and k.endswith(("_API_KEY", "_BASE_URL", "_MODEL", "PREFER"))})
 SOURCES = ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")
-CRITICS = ("GROQ_API_KEY", "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")
+CRITICS = ("GROQ_API_KEY", "GEMINI_API_KEY", "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL")
 
 pytestmark = [pytest.mark.live,
               pytest.mark.skipif(not any(ENV.get(k) for k in SOURCES), reason="no model provider in .env")]
