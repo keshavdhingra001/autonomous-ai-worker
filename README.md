@@ -66,6 +66,10 @@ optional, and the worker uses whatever is set up on that machine.
 | Ollama on this or another machine | [Local models](#local-models) | `OLLAMA_BASE_URL=http://localhost:11434/v1` |
 | LM Studio on this machine | [Local models](#local-models) | `LMSTUDIO_BASE_URL=http://localhost:1234/v1` |
 
+Free models come and go. If `worker doctor` says a model is not listed, pick another one (for
+OpenRouter, any id ending in `:free` on https://openrouter.ai/models) and set it with `<NAME>_MODEL`,
+e.g. `OPENROUTER_MODEL=...`.
+
 When both cloud and local providers are set up, `LLM_PREFER` decides which group is asked first:
 `cloud` (the default) uses the local model when a free tier runs out for the day; `local` uses the
 cloud as a backup when the local model is off or fails. A provider that answers "rate limited" is
@@ -347,7 +351,7 @@ from their descriptions.
 |---|---|
 | Google Gemini (`gemini-flash-latest`, AI Studio free tier) | first cloud choice for understanding, planning, extraction |
 | Groq (`openai/gpt-oss-120b`, free tier) | next cloud choice for the same roles, and the cloud critic |
-| OpenRouter (`openai/gpt-oss-20b:free`) | last cloud choice |
+| OpenRouter (`nvidia/nemotron-3-super-120b-a12b:free`) | last cloud choice |
 | Ollama (`qwen2.5:3b`) and LM Studio (`qwen2.5-3b-instruct`), optional | every role, on this machine or another one ([Local models](#local-models)) |
 | FastAPI, uvicorn, SQLite | the simulated company app; FastAPI also serves the web page |
 | httpx, pydantic v2, pypdf, python-dotenv, rich | HTTP, schemas and validation, PDF text, config, CLI |
