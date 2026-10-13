@@ -262,6 +262,8 @@ class LLMSession:
             except httpx.HTTPError as exc:
                 timed_out = isinstance(exc, httpx.TimeoutException)
                 kind = "timeout" if timed_out else "connection error"
+                if isinstance(exc, httpx.ConnectError):
+                    self.state.usage[counter] -= 1  # refused before any model saw it: not a model call
                 self._fail(role, p, entry, t0, kind)
                 if not timed_out:
                     self._rest(p, REST_UNREACHABLE_S, kind)

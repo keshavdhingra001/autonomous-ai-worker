@@ -245,7 +245,8 @@ def test_unreachable_local_server_is_skipped_for_a_while(cfg, monkeypatch):
     s, state = session(cfg, script)
     assert s.complete_json("plan", "sys", "a", Answer)[1] == "lmstudio"
     assert s.complete_json("plan", "sys", "b", Answer)[1] == "lmstudio"
-    assert [n for n, _ in script.requests] == ["ollama", "lmstudio", "lmstudio"] and state.usage["llm_calls"] == 3
+    assert [n for n, _ in script.requests] == ["ollama", "lmstudio", "lmstudio"]
+    assert state.usage["llm_calls"] == 2  # the refused connection reached no model, so it is not counted
 
 
 def test_everything_resting_is_unavailable_and_says_why(keyed):
