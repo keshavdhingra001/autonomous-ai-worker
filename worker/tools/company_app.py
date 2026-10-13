@@ -34,6 +34,9 @@ def _detail(r: httpx.Response) -> str:
 def request(ctx: ToolContext, method: str, path: str, **kw) -> tuple[httpx.Response | None, ToolError | None]:
     try:
         r = ctx.http.request(method, path, **kw)
+    except httpx.ConnectTimeout:  # never sent: Windows retries a closed port for ~2 s instead of refusing it
+        return None, ToolError(type="connection", message="cannot reach the company app: connect timed out",
+                               retryable=True)
     except httpx.TimeoutException:
         return None, ToolError(type="timeout", message=f"{method} {path} timed out", retryable=True)
     except httpx.TransportError as exc:

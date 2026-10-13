@@ -1,6 +1,7 @@
 """Each tool in isolation, against the real documents folder and the real company app."""
 
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from tests.conftest import ACME_1057
 from worker.config import ROOT
 from worker.tools.base import ToolContext, default_registry
+from worker.tools.company_app import request
 from worker.tools.extract import Extraction, finalize, rules_extract, same_value
 from worker.tools.files import load_text
 
@@ -203,6 +205,16 @@ def test_create_transient_error_is_retryable_and_not_written(ctx, app_server):
 def test_create_rejects_invalid_invoice(ctx):
     r = run("app_create", ctx, invoice={**ACME_1057, "amount": "lots"})
     assert r.status == "error" and r.error.type == "invalid_input"
+
+
+def test_connect_timeout_is_a_connection_error_not_an_unknown_outcome():
+    """On Windows a closed port is retried for ~2 s and surfaces as a connect timeout."""
+    def refuse_slowly(request):
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    ctx = SimpleNamespace(http=httpx.Client(transport=httpx.MockTransport(refuse_slowly), base_url="http://app.test"))
+    r, err = request(ctx, "GET", "/api/invoices")
+    assert r is None and (err.type, err.retryable) == ("connection", True) and "connect timed out" in err.message
 
 
 def test_app_down_is_a_retryable_connection_error(cfg):
